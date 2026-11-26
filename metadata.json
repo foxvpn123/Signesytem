@@ -1,0 +1,6 @@
+{
+  "name": "Janashakthi SignFlow",
+  "description": "Enterprise Digital Signature Card Management System for Janashakthi Life Insurance with authentic PDF template preservation, cryptographic signing links, and role-based compliance controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

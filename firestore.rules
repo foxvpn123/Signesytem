@@ -1,0 +1,358 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'foxvpninternet@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isActiveAgent() {
+      return isVerified()
+        && exists(/databases/$(database)/documents/agents/$(request.auth.uid))
+        && get(/databases/$(database)/documents/agents/$(request.auth.uid)).data.status == 'active';
+    }
+
+    // Entity Validators
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'fullName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.role in ['admin', 'agent']
+        && data.status in ['pending_approval', 'active', 'rejected', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgent(data) {
+      return data.keys().hasAll(['uid', 'fullName', 'agentCode', 'email', 'mobile', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'agentCode', 'email', 'mobile', 'status', 'reviewedBy', 'rejectionReason', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.agentCode is string && data.agentCode.size() >= 3 && data.agentCode.size() <= 40 && data.agentCode.matches('^[A-Z0-9/\\-]+$')
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
+        && data.mobile is string && data.mobile.size() >= 7 && data.mobile.size() <= 20
+        && data.status in ['pending_approval', 'active', 'rejected', 'suspended']
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 128))
+        && (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSignatureRequest(data) {
+      return data.keys().hasAll(['requestId', 'agentUid', 'agentCode', 'customerName', 'signatureMode', 'status', 'templateId', 'templateVersion', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['requestId', 'agentUid', 'agentCode', 'customerName', 'signatureMode', 'status', 'templateId', 'templateVersion', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.requestId)
+        && isValidId(data.agentUid)
+        && data.agentCode is string && data.agentCode.size() >= 3 && data.agentCode.size() <= 40
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
+        && data.signatureMode in ['principal_only', 'principal_and_spouse']
+        && data.status in ['pending', 'partially_signed', 'signatures_collected', 'ready_for_review', 'completed', 'expired', 'revoked']
+        && isValidId(data.templateId)
+        && data.templateVersion is int && data.templateVersion >= 1
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSignerAssignment(data) {
+      return data.keys().hasAll(['assignmentId', 'requestId', 'agentUid', 'role', 'status', 'createdAt'])
+        && data.keys().hasOnly(['assignmentId', 'requestId', 'agentUid', 'role', 'status', 'signedAt', 'createdAt'])
+        && isValidId(data.assignmentId)
+        && isValidId(data.requestId)
+        && isValidId(data.agentUid)
+        && data.role in ['principal', 'spouse']
+        && data.status in ['pending', 'signed', 'expired', 'revoked']
+        && (!('signedAt' in data) || data.signedAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSignatureSubmission(data) {
+      return data.keys().hasAll(['submissionId', 'requestId', 'assignmentId', 'agentUid', 'role', 'checksumSha256', 'consentAccepted', 'language', 'submittedAt'])
+        && data.keys().hasOnly(['submissionId', 'requestId', 'assignmentId', 'agentUid', 'role', 'checksumSha256', 'consentAccepted', 'language', 'submittedAt'])
+        && isValidId(data.submissionId)
+        && isValidId(data.requestId)
+        && isValidId(data.assignmentId)
+        && isValidId(data.agentUid)
+        && data.role in ['principal', 'spouse']
+        && data.checksumSha256 is string && data.checksumSha256.size() == 64
+        && data.consentAccepted == true
+        && data.language in ['en', 'si', 'ta']
+        && data.submittedAt is timestamp;
+    }
+
+    function isValidPdfTemplate(data) {
+      return data.keys().hasAll(['templateId', 'name', 'version', 'checksumSha256', 'isActive', 'createdAt'])
+        && data.keys().hasOnly(['templateId', 'name', 'version', 'checksumSha256', 'isActive', 'updatedBy', 'createdAt'])
+        && isValidId(data.templateId)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.version is int && data.version >= 1
+        && data.checksumSha256 is string && data.checksumSha256.size() == 64
+        && data.isActive is bool
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGeneratedDocument(data) {
+      return data.keys().hasAll(['documentId', 'requestId', 'agentUid', 'templateId', 'templateVersion', 'checksumSha256', 'filename', 'generatedAt'])
+        && data.keys().hasOnly(['documentId', 'requestId', 'agentUid', 'templateId', 'templateVersion', 'checksumSha256', 'filename', 'generatedAt'])
+        && isValidId(data.documentId)
+        && isValidId(data.requestId)
+        && isValidId(data.agentUid)
+        && isValidId(data.templateId)
+        && data.templateVersion is int && data.templateVersion >= 1
+        && data.checksumSha256 is string && data.checksumSha256.size() == 64
+        && data.filename is string && data.filename.size() >= 5 && data.filename.size() <= 120
+        && data.generatedAt is timestamp;
+    }
+
+    function isValidAuditEvent(data) {
+      return data.keys().hasAll(['eventId', 'actorRole', 'action', 'targetType', 'targetId', 'createdAt'])
+        && data.keys().hasOnly(['eventId', 'actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'createdAt'])
+        && isValidId(data.eventId)
+        && (!('actorUid' in data) || (data.actorUid is string && data.actorUid.size() <= 128))
+        && data.actorRole in ['admin', 'agent', 'signer', 'system']
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.targetType is string && data.targetType.size() >= 2 && data.targetType.size() <= 60
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSystemSetting(data) {
+      return data.keys().hasAll(['settingId', 'productionSigningEnabled', 'tokenExpiryHours', 'dataRetentionDays', 'updatedAt'])
+        && data.keys().hasOnly(['settingId', 'productionSigningEnabled', 'tokenExpiryHours', 'dataRetentionDays', 'updatedAt'])
+        && isValidId(data.settingId)
+        && data.productionSigningEnabled is bool
+        && data.tokenExpiryHours is int && data.tokenExpiryHours >= 1 && data.tokenExpiryHours <= 168
+        && data.dataRetentionDays is int && data.dataRetentionDays >= 30 && data.dataRetentionDays <= 3650
+        && data.updatedAt is timestamp;
+    }
+
+    // Connection test helper
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Admins registry
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create, update, delete: if isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    // Users collection (PII isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(userId)
+        && isSignedIn()
+        && request.auth.uid == userId
+        && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().role == 'agent' && incoming().status == 'pending_approval')
+          || (isBootstrappedAdmin() && incoming().role == 'admin' && incoming().status == 'active')
+        );
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Agents collection (PII isolated to owner or admin)
+    match /agents/{agentId} {
+      allow get: if isValidId(agentId) && isSignedIn() && (request.auth.uid == agentId || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(agentId)
+        && isSignedIn()
+        && request.auth.uid == agentId
+        && isValidAgent(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending_approval'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(agentId)
+        && isSignedIn()
+        && isValidAgent(incoming())
+        && incoming().uid == existing().uid
+        && incoming().agentCode == existing().agentCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            request.auth.uid == agentId
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'mobile', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Signature Requests (strict agent data isolation)
+    match /signature_requests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().agentUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.agentUid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isValidId(requestId)
+        && isActiveAgent()
+        && isValidSignatureRequest(incoming())
+        && incoming().requestId == requestId
+        && incoming().agentUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId)
+        && isSignedIn()
+        && isValidSignatureRequest(incoming())
+        && incoming().requestId == existing().requestId
+        && incoming().agentUid == existing().agentUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isActiveAgent()
+            && existing().agentUid == request.auth.uid
+            && !(existing().status in ['completed', 'revoked'])
+            && incoming().status == 'revoked'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Signer Assignments (relational Master Gate check on parent signature_requests)
+    match /signer_assignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && isSignedIn() && (existing().agentUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.agentUid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isValidId(assignmentId)
+        && isActiveAgent()
+        && isValidSignerAssignment(incoming())
+        && incoming().assignmentId == assignmentId
+        && incoming().agentUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/signature_requests/$(incoming().requestId))
+        && get(/databases/$(database)/documents/signature_requests/$(incoming().requestId)).data.agentUid == request.auth.uid;
+      allow update: if isValidId(assignmentId)
+        && isValidSignerAssignment(incoming())
+        && isAdmin();
+      allow delete: if false;
+    }
+
+    // Signing Tokens (never readable or writable by non-admin clients)
+    match /signing_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow write: if false;
+    }
+
+    // Signature Submissions (immutable once stored)
+    match /signature_submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && isSignedIn() && (existing().agentUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.agentUid == request.auth.uid || isBootstrappedAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // PDF Templates (active agents can read metadata; only admin can manage)
+    match /pdf_templates/{templateId} {
+      allow get: if isValidId(templateId) && (isActiveAgent() || isAdmin());
+      allow list: if isSignedIn() && (resource.data.isActive == true || isBootstrappedAdmin());
+      allow create: if isValidId(templateId)
+        && isAdmin()
+        && isValidPdfTemplate(incoming())
+        && incoming().templateId == templateId
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(templateId)
+        && isAdmin()
+        && isValidPdfTemplate(incoming())
+        && incoming().templateId == existing().templateId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if false;
+    }
+
+    // Generated Documents (agent isolation + immutable)
+    match /generated_documents/{documentId} {
+      allow get: if isValidId(documentId) && isSignedIn() && (existing().agentUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.agentUid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isValidId(documentId)
+        && isAdmin()
+        && isValidGeneratedDocument(incoming())
+        && incoming().documentId == documentId;
+      allow update, delete: if false;
+    }
+
+    // Audit Events (append-only)
+    match /audit_events/{eventId} {
+      allow get: if isValidId(eventId) && isSignedIn() && (existing().actorUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.actorUid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isValidId(eventId)
+        && isSignedIn()
+        && isValidAuditEvent(incoming())
+        && incoming().eventId == eventId
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // System Settings (admin-managed compliance & security parameters)
+    match /system_settings/{settingId} {
+      allow get: if isValidId(settingId) && isSignedIn();
+      allow list: if isBootstrappedAdmin();
+      allow create, update: if isValidId(settingId)
+        && isAdmin()
+        && isValidSystemSetting(incoming())
+        && incoming().settingId == settingId
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

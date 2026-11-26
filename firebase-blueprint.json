@@ -1,0 +1,203 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated platform user profile and role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "agent"] },
+        "status": { "type": "string", "enum": ["pending_approval", "active", "rejected", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "fullName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "Agent": {
+      "title": "Agent",
+      "description": "Registered insurance agent record linked to a user account.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "agentCode": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[A-Z0-9/\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "mobile": { "type": "string", "minLength": 7, "maxLength": 20 },
+        "status": { "type": "string", "enum": ["pending_approval", "active", "rejected", "suspended"] },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "agentCode", "email", "mobile", "status", "createdAt", "updatedAt"]
+    },
+    "SignatureRequest": {
+      "title": "SignatureRequest",
+      "description": "Signature card collection request created by an active insurance agent.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentCode": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "signatureMode": { "type": "string", "enum": ["principal_only", "principal_and_spouse"] },
+        "status": { "type": "string", "enum": ["pending", "partially_signed", "signatures_collected", "ready_for_review", "completed", "expired", "revoked"] },
+        "templateId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "templateVersion": { "type": "integer" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "agentUid", "agentCode", "customerName", "signatureMode", "status", "templateId", "templateVersion", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "SignerAssignment": {
+      "title": "SignerAssignment",
+      "description": "Individual signer assignment (principal or spouse) for a signature request.",
+      "type": "object",
+      "properties": {
+        "assignmentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["principal", "spouse"] },
+        "status": { "type": "string", "enum": ["pending", "signed", "expired", "revoked"] },
+        "signedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assignmentId", "requestId", "agentUid", "role", "status", "createdAt"]
+    },
+    "SigningToken": {
+      "title": "SigningToken",
+      "description": "Metadata for hashed single-use signing tokens (hashes stored exclusively on server).",
+      "type": "object",
+      "properties": {
+        "tokenId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assignmentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["active", "used", "revoked", "expired"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tokenId", "requestId", "assignmentId", "status", "expiresAt", "createdAt"]
+    },
+    "SignatureSubmission": {
+      "title": "SignatureSubmission",
+      "description": "Immutable record of a collected signature (binary PNG stored in private storage).",
+      "type": "object",
+      "properties": {
+        "submissionId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assignmentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["principal", "spouse"] },
+        "checksumSha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "consentAccepted": { "type": "boolean" },
+        "language": { "type": "string", "enum": ["en", "si", "ta"] },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["submissionId", "requestId", "assignmentId", "agentUid", "role", "checksumSha256", "consentAccepted", "language", "submittedAt"]
+    },
+    "PdfTemplate": {
+      "title": "PdfTemplate",
+      "description": "Versioned official PDF template and calibrated signature placement coordinates.",
+      "type": "object",
+      "properties": {
+        "templateId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "version": { "type": "integer" },
+        "checksumSha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "isActive": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["templateId", "name", "version", "checksumSha256", "isActive", "createdAt"]
+    },
+    "GeneratedDocument": {
+      "title": "GeneratedDocument",
+      "description": "Server-generated signature card PDF metadata and checksum.",
+      "type": "object",
+      "properties": {
+        "documentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "templateId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "templateVersion": { "type": "integer" },
+        "checksumSha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "filename": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "generatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["documentId", "requestId", "agentUid", "templateId", "templateVersion", "checksumSha256", "filename", "generatedAt"]
+    },
+    "AuditEvent": {
+      "title": "AuditEvent",
+      "description": "Immutable security and compliance audit trail entry.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorRole": { "type": "string", "enum": ["admin", "agent", "signer", "system"] },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetType": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "actorRole", "action", "targetType", "targetId", "createdAt"]
+    },
+    "SystemSetting": {
+      "title": "SystemSetting",
+      "description": "Enterprise compliance, retention, and security configuration.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productionSigningEnabled": { "type": "boolean" },
+        "tokenExpiryHours": { "type": "integer" },
+        "dataRetentionDays": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingId", "productionSigningEnabled", "tokenExpiryHours", "dataRetentionDays", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Authenticated user account and role metadata."
+    },
+    "/agents/{agentId}": {
+      "schema": { "$ref": "#/entities/Agent" },
+      "description": "Insurance agent registration and approval state."
+    },
+    "/signature_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/SignatureRequest" },
+      "description": "Signature card collection requests isolated by agent."
+    },
+    "/signer_assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/SignerAssignment" },
+      "description": "Principal and spouse signer assignments."
+    },
+    "/signing_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/SigningToken" },
+      "description": "Hashed token metadata (server-managed)."
+    },
+    "/signature_submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/SignatureSubmission" },
+      "description": "Immutable signature submission audit metadata."
+    },
+    "/pdf_templates/{templateId}": {
+      "schema": { "$ref": "#/entities/PdfTemplate" },
+      "description": "Versioned official PDF template metadata."
+    },
+    "/generated_documents/{documentId}": {
+      "schema": { "$ref": "#/entities/GeneratedDocument" },
+      "description": "Generated signature card document metadata."
+    },
+    "/audit_events/{eventId}": {
+      "schema": { "$ref": "#/entities/AuditEvent" },
+      "description": "Immutable security and compliance audit trail."
+    },
+    "/system_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSetting" },
+      "description": "System compliance and security configuration."
+    }
+  }
+}
