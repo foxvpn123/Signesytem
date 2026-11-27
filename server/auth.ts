@@ -1,58 +1,34 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { getDb } from './db.ts';
+import {
+  FirebaseConfigurationError,
+  getAdminAuthForTokenVerification,
+  isProductionEnvironment,
+} from './firebaseAdmin.ts';
+import { getStore, type VerifiedActorRecord } from './store.ts';
 
-export interface VerifiedActor {
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-  role: 'admin' | 'agent';
-  agentStatus: 'pending_approval' | 'active' | 'rejected' | 'suspended' | null;
-  agentCode: string | null;
-  fullName: string;
-}
-
+export type VerifiedActor = VerifiedActorRecord;
 export type AuthenticatedRequest = Request & { actor?: VerifiedActor };
 
-let cachedProjectId: string | null = null;
-function loadFirebaseProjectId(): string | null {
-  if (cachedProjectId) return cachedProjectId;
-  if (process.env.FIREBASE_PROJECT_ID) {
-    cachedProjectId = process.env.FIREBASE_PROJECT_ID;
-    return cachedProjectId;
-  }
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(configPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (parsed && typeof parsed.projectId === 'string' && parsed.projectId !== 'remixed-project-id') {
-        cachedProjectId = parsed.projectId;
-        return cachedProjectId;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
+const DEV_EPHEMERAL_PEPPER = crypto.randomBytes(32).toString('hex');
+
+export function isTokenPepperConfigured(): boolean {
+  const configured = process.env.SIGNFLOW_TOKEN_PEPPER?.trim();
+  if (configured && configured.length >= 16) return true;
+  return !isProductionEnvironment();
 }
 
-function getAdminAuth() {
-  const projectId = loadFirebaseProjectId();
-  if (!projectId) {
-    throw new Error('Firebase configuration missing (firebase-applet-config.json).');
-  }
-  // Initialize ONLY with projectId; verifyIdToken(token) needs no IAM roles.
-  const app = getApps().length ? getApp() : initializeApp({ projectId });
-  return getAuth(app);
-}
-
-const EPHEMERAL_PEPPER = crypto.randomBytes(32).toString('hex');
 export function getServerPepper(): string {
-  return process.env.SIGNFLOW_TOKEN_PEPPER || EPHEMERAL_PEPPER;
+  const configured = process.env.SIGNFLOW_TOKEN_PEPPER?.trim();
+  if (configured) {
+    return configured;
+  }
+  if (isProductionEnvironment()) {
+    throw new FirebaseConfigurationError(
+      'SIGNFLOW_TOKEN_PEPPER environment variable is required in production so signing links and download tokens remain valid across serverless invocations.'
+    );
+  }
+  return DEV_EPHEMERAL_PEPPER;
 }
 
 export function getBootstrapAdminEmail(): string {
@@ -62,7 +38,7 @@ export function getBootstrapAdminEmail(): string {
 export async function verifyCallerToken(
   token: string
 ): Promise<{ uid: string; email: string; emailVerified: boolean; name?: string }> {
-  // Optional test-only verifier hook when running automated integration tests without live Firebase tokens
+  // Test-only verifier hook when running automated integration tests without live Firebase tokens
   if (process.env.NODE_ENV === 'test' && process.env.SIGNFLOW_TEST_AUTH === '1' && token.startsWith('test-token:')) {
     const raw = token.slice('test-token:'.length);
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
@@ -74,7 +50,7 @@ export async function verifyCallerToken(
     };
   }
 
-  const decoded = await getAdminAuth().verifyIdToken(token);
+  const decoded = await getAdminAuthForTokenVerification().verifyIdToken(token);
   if (!decoded.uid || !decoded.email) {
     throw new Error('Invalid authentication token payload.');
   }
@@ -86,72 +62,14 @@ export async function verifyCallerToken(
   };
 }
 
-export function resolveActorFromDb(verified: {
+export async function resolveActorFromStore(verified: {
   uid: string;
   email: string;
   emailVerified: boolean;
   name?: string;
-}): VerifiedActor {
-  const db = getDb();
-  const bootstrapEmail = getBootstrapAdminEmail();
-  const isBootstrappedAdmin = verified.emailVerified && verified.email === bootstrapEmail;
-
-  const userRow = db
-    .prepare('SELECT uid, email, full_name, role, status FROM users WHERE uid = ?')
-    .get(verified.uid) as
-    | { uid: string; email: string; full_name: string; role: 'admin' | 'agent'; status: VerifiedActor['agentStatus'] }
-    | undefined;
-
-  const agentRow = db
-    .prepare('SELECT uid, full_name, agent_code, status FROM agents WHERE uid = ?')
-    .get(verified.uid) as
-    | { uid: string; full_name: string; agent_code: string; status: VerifiedActor['agentStatus'] }
-    | undefined;
-
-  if (isBootstrappedAdmin) {
-    const now = new Date().toISOString();
-    if (!userRow) {
-      db.prepare(
-        `INSERT INTO users (uid, email, full_name, role, status, email_verified, created_at, updated_at)
-         VALUES (?, ?, ?, 'admin', 'active', 1, ?, ?)`
-      ).run(verified.uid, verified.email, verified.name || 'System Administrator', now, now);
-    } else if (userRow.role !== 'admin' || userRow.status !== 'active') {
-      db.prepare(
-        `UPDATE users SET role = 'admin', status = 'active', email_verified = 1, updated_at = ? WHERE uid = ?`
-      ).run(now, verified.uid);
-    }
-    return {
-      uid: verified.uid,
-      email: verified.email,
-      emailVerified: true,
-      role: 'admin',
-      agentStatus: 'active',
-      agentCode: agentRow?.agent_code ?? 'ADMIN',
-      fullName: userRow?.full_name || verified.name || 'System Administrator',
-    };
-  }
-
-  if (userRow?.role === 'admin' && userRow.status === 'active' && verified.emailVerified) {
-    return {
-      uid: verified.uid,
-      email: verified.email,
-      emailVerified: true,
-      role: 'admin',
-      agentStatus: 'active',
-      agentCode: agentRow?.agent_code ?? 'ADMIN',
-      fullName: userRow.full_name,
-    };
-  }
-
-  return {
-    uid: verified.uid,
-    email: verified.email,
-    emailVerified: verified.emailVerified,
-    role: 'agent',
-    agentStatus: agentRow?.status ?? userRow?.status ?? null,
-    agentCode: agentRow?.agent_code ?? null,
-    fullName: agentRow?.full_name || userRow?.full_name || verified.name || verified.email,
-  };
+}): Promise<VerifiedActor> {
+  const store = await getStore();
+  return store.resolveActor(verified, getBootstrapAdminEmail());
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -161,10 +79,23 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     return;
   }
   const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
   verifyCallerToken(token)
-    .then((verified) => {
-      req.actor = resolveActorFromDb(verified);
-      next();
+    .then(async (verified) => {
+      try {
+        req.actor = await resolveActorFromStore(verified);
+        next();
+      } catch (err) {
+        if (err instanceof FirebaseConfigurationError) {
+          res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to resolve authenticated user profile.' });
+      }
     })
     .catch(() => {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
@@ -206,7 +137,7 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
   next();
 }
 
-// Sliding window rate limiter
+// Sliding window rate limiter with bounded bucket cleanup
 const rateBuckets = new Map<string, number[]>();
 
 export function createRateLimiter(options: { windowMs: number; maxRequests: number; keyPrefix: string }) {
@@ -222,6 +153,12 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
     }
     timestamps.push(now);
     rateBuckets.set(key, timestamps);
+    if (rateBuckets.size > 2000) {
+      for (const [k, vals] of rateBuckets.entries()) {
+        const fresh = vals.filter((t) => t > windowStart);
+        if (fresh.length === 0) rateBuckets.delete(k);
+      }
+    }
     next();
   };
 }
@@ -249,10 +186,15 @@ export function verifyShortLivedDownloadToken(
   const parts = signedToken.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', getServerPepper())
-    .update(payload)
-    .digest('base64url');
+  let expectedSig: string;
+  try {
+    expectedSig = crypto
+      .createHmac('sha256', getServerPepper())
+      .update(payload)
+      .digest('base64url');
+  } catch {
+    return null;
+  }
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {

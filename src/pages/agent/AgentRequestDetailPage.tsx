@@ -6,7 +6,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { PdfPreviewModal } from '../../components/PdfPreviewModal';
 import { StatusLabel } from '../../components/StatusLabel';
 import { useToast } from '../../components/ToastProvider';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, buildApiUrl } from '../../lib/api';
 
 interface RequestDetailData {
   request: {
@@ -119,7 +119,7 @@ export function AgentRequestDetailPage() {
       { method: 'POST' }
     );
     const link = document.createElement('a');
-    link.href = `${res.url}?download=1`;
+    link.href = `${buildApiUrl(res.url)}?download=1`;
     link.download = res.filename;
     document.body.appendChild(link);
     link.click();

@@ -1,6 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
   onAuthStateChanged,
   reload,
   sendEmailVerification,
@@ -11,9 +12,8 @@ import {
   updateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { apiRequest } from '../lib/api';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, googleProvider } from '../lib/firebase';
 
 export interface ActorProfile {
   uid: string;
@@ -43,6 +43,7 @@ interface AuthContextValue {
   tokenExpiryHours: number;
   activeTemplate: AuthMeResponse['activeTemplate'];
   loading: boolean;
+  profileError: string | null;
   emailProviderDisabledNotice: boolean;
   refreshProfile: () => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
@@ -79,66 +80,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [tokenExpiryHours, setTokenExpiryHours] = useState(24);
   const [activeTemplate, setActiveTemplate] = useState<AuthMeResponse['activeTemplate']>(null);
   const [loading, setLoading] = useState(true);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [emailProviderDisabledNotice, setEmailProviderDisabledNotice] = useState(false);
+  const isRegisteringRef = useRef(false);
 
-  const syncFirestoreUser = useCallback(async (user: FirebaseUser, resolvedActor: ActorProfile) => {
+  const fetchActorProfile = useCallback(async (user: FirebaseUser | null, throwOnError = false) => {
+    if (!user) {
+      setActor(null);
+      setProfileError(null);
+      setLoading(false);
+      return;
+    }
     try {
-      const userRef = doc(db, 'users', user.uid);
-      const snap = await getDoc(userRef);
-      if (!snap.exists()) {
-        await setDoc(userRef, {
-          uid: user.uid,
-          email: resolvedActor.email,
-          fullName: resolvedActor.fullName,
-          role: resolvedActor.role,
-          status: resolvedActor.role === 'admin' ? 'active' : resolvedActor.agentStatus || 'pending_approval',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      if (resolvedActor.role === 'admin') {
-        const adminRef = doc(db, 'admins', user.uid);
-        const adminSnap = await getDoc(adminRef);
-        if (!adminSnap.exists()) {
-          await setDoc(adminRef, {
-            uid: user.uid,
-            email: resolvedActor.email,
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
+      const data = await apiRequest<AuthMeResponse>('/api/auth/me');
+      setActor(data.actor);
+      setProfileError(null);
+      setProductionSigningEnabled(data.productionSigningEnabled);
+      setTokenExpiryHours(data.tokenExpiryHours);
+      setActiveTemplate(data.activeTemplate);
     } catch (err) {
-      // Non-fatal if user is pending verification or Firestore rules disallow premature write
-      console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err);
+      const message = err instanceof Error ? err.message : 'Unable to reach SignFlow backend service.';
+      console.error('Failed to resolve actor profile:', err);
+      setActor(null);
+      setProfileError(message);
+      if (throwOnError) {
+        throw new Error(message);
+      }
+    } finally {
+      setLoading(false);
     }
   }, []);
 
-  const fetchActorProfile = useCallback(
-    async (user: FirebaseUser | null) => {
-      if (!user) {
-        setActor(null);
-        setLoading(false);
-        return;
-      }
-      try {
-        const data = await apiRequest<AuthMeResponse>('/api/auth/me');
-        setActor(data.actor);
-        setProductionSigningEnabled(data.productionSigningEnabled);
-        setTokenExpiryHours(data.tokenExpiryHours);
-        setActiveTemplate(data.activeTemplate);
-        await syncFirestoreUser(user, data.actor);
-      } catch (err) {
-        console.error('Failed to resolve actor profile:', err);
-        setActor(null);
-      } finally {
-        setLoading(false);
-      }
-    },
-    [syncFirestoreUser]
-  );
-
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
+      if (isRegisteringRef.current) {
+        return;
+      }
       setFirebaseUser(user);
       if (user) {
         setLoading(true);
@@ -183,7 +160,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithEmail = async (email: string, password: string) => {
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      await fetchActorProfile(cred.user);
+      await fetchActorProfile(cred.user, true);
     } catch (err) {
       handleAuthError(err);
     }
@@ -192,43 +169,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithGoogle = async () => {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      await fetchActorProfile(cred.user);
+      await fetchActorProfile(cred.user, true);
     } catch (err) {
       handleAuthError(err);
-    }
-  };
-
-  const completeAgentRegistrationDocs = async (
-    user: FirebaseUser,
-    params: { fullName: string; agentCode: string; mobile: string }
-  ) => {
-    const res = await apiRequest<{ status: string; agentCode: string }>('/api/auth/register-agent', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
-
-    try {
-      await setDoc(doc(db, 'users', user.uid), {
-        uid: user.uid,
-        email: (user.email || '').toLowerCase(),
-        fullName: params.fullName.trim(),
-        role: 'agent',
-        status: 'pending_approval',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await setDoc(doc(db, 'agents', user.uid), {
-        uid: user.uid,
-        fullName: params.fullName.trim(),
-        agentCode: res.agentCode,
-        email: (user.email || '').toLowerCase(),
-        mobile: params.mobile.trim(),
-        status: 'pending_approval',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (fsErr) {
-      handleFirestoreError(fsErr, OperationType.WRITE, `agents/${user.uid}`);
     }
   };
 
@@ -239,18 +182,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     mobile: string;
     password: string;
   }) => {
+    let createdUser: FirebaseUser | null = null;
+    isRegisteringRef.current = true;
     try {
       const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
-      await updateProfile(cred.user, { displayName: params.fullName.trim() });
-      await sendEmailVerification(cred.user);
-      await completeAgentRegistrationDocs(cred.user, {
-        fullName: params.fullName,
-        agentCode: params.agentCode,
-        mobile: params.mobile,
+      createdUser = cred.user;
+
+      await updateProfile(createdUser, { displayName: params.fullName.trim() });
+      const idToken = await createdUser.getIdToken(true);
+
+      await apiRequest<{ status: string; agentCode: string }>('/api/auth/register-agent', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({
+          fullName: params.fullName,
+          agentCode: params.agentCode,
+          mobile: params.mobile,
+        }),
       });
-      await fetchActorProfile(cred.user);
+
+      await sendEmailVerification(createdUser).catch((verifyErr) => {
+        console.warn('Verification email dispatch warning:', verifyErr);
+      });
+
+      setFirebaseUser(createdUser);
+      await fetchActorProfile(createdUser);
     } catch (err) {
+      // Prevent orphaned Firebase Auth accounts when backend registration fails
+      if (createdUser) {
+        try {
+          await deleteUser(createdUser);
+        } catch {
+          await signOut(auth).catch(() => {});
+        }
+        setFirebaseUser(null);
+        setActor(null);
+      }
       handleAuthError(err);
+    } finally {
+      isRegisteringRef.current = false;
     }
   };
 
@@ -260,7 +230,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     mobile: string;
   }) => {
     if (!auth.currentUser) throw new Error('Sign in with Google first.');
-    await completeAgentRegistrationDocs(auth.currentUser, params);
+    await apiRequest<{ status: string; agentCode: string }>('/api/auth/register-agent', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
     await fetchActorProfile(auth.currentUser);
   };
 
@@ -280,6 +253,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = async () => {
     await signOut(auth);
     setActor(null);
+    setProfileError(null);
   };
 
   return (
@@ -291,6 +265,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         tokenExpiryHours,
         activeTemplate,
         loading,
+        profileError,
         emailProviderDisabledNotice,
         refreshProfile,
         loginWithEmail,

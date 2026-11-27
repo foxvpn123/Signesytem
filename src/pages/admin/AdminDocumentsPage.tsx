@@ -3,7 +3,7 @@ import { Download, Eye, Search } from 'lucide-react';
 import { AppShell } from '../../components/AppShell';
 import { PdfPreviewModal } from '../../components/PdfPreviewModal';
 import { StatusLabel } from '../../components/StatusLabel';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, buildApiUrl } from '../../lib/api';
 
 interface DocumentRow {
   document_id: string;
@@ -54,7 +54,7 @@ export function AdminDocumentsPage() {
       { method: 'POST' }
     );
     const link = document.createElement('a');
-    link.href = `${res.url}?download=1`;
+    link.href = `${buildApiUrl(res.url)}?download=1`;
     link.download = res.filename;
     document.body.appendChild(link);
     link.click();

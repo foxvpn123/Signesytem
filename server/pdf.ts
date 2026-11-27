@@ -125,13 +125,14 @@ export function normalizedBoxToPdfRect(params: {
   return { x, y, width, height, rotateDegrees: 0 };
 }
 
-export async function generateSignatureCardPdf(params: {
-  template: PdfTemplateRecord;
+export async function generateSignatureCardPdfFromBytes(params: {
+  templateBytes: Buffer;
+  principalBox: SignatureBoxConfig;
+  spouseBox: SignatureBoxConfig;
   principalPng?: Buffer | null;
   spousePng?: Buffer | null;
 }): Promise<{ pdfBuffer: Buffer; checksumSha256: string }> {
-  const templateBytes = loadVerifiedTemplateBytes(params.template);
-  const pdfDoc = await PDFDocument.load(templateBytes);
+  const pdfDoc = await PDFDocument.load(params.templateBytes);
   const pages = pdfDoc.getPages();
   if (pages.length === 0) {
     throw new TemplateConfigError('Official PDF template contains zero pages.');
@@ -140,9 +141,6 @@ export async function generateSignatureCardPdf(params: {
   const page = pages[0];
   const cropBox = page.getCropBox();
   const rotationAngle = page.getRotation().angle;
-
-  const principalBox: SignatureBoxConfig = JSON.parse(params.template.principal_box_json);
-  const spouseBox: SignatureBoxConfig = JSON.parse(params.template.spouse_box_json);
 
   const drawContainedPng = async (pngBytes: Buffer, box: SignatureBoxConfig) => {
     const embedded = await pdfDoc.embedPng(pngBytes);
@@ -163,16 +161,33 @@ export async function generateSignatureCardPdf(params: {
   };
 
   if (params.principalPng) {
-    await drawContainedPng(params.principalPng, principalBox);
+    await drawContainedPng(params.principalPng, params.principalBox);
   }
   if (params.spousePng) {
-    await drawContainedPng(params.spousePng, spouseBox);
+    await drawContainedPng(params.spousePng, params.spouseBox);
   }
 
   // Save without modifying original page geometry, fonts, Sinhala text, or adding footers/watermarks.
   const outBytes = Buffer.from(await pdfDoc.save({ useObjectStreams: false }));
   const checksumSha256 = sha256Buffer(outBytes);
   return { pdfBuffer: outBytes, checksumSha256 };
+}
+
+export async function generateSignatureCardPdf(params: {
+  template: PdfTemplateRecord;
+  principalPng?: Buffer | null;
+  spousePng?: Buffer | null;
+}): Promise<{ pdfBuffer: Buffer; checksumSha256: string }> {
+  const templateBytes = loadVerifiedTemplateBytes(params.template);
+  const principalBox: SignatureBoxConfig = JSON.parse(params.template.principal_box_json);
+  const spouseBox: SignatureBoxConfig = JSON.parse(params.template.spouse_box_json);
+  return generateSignatureCardPdfFromBytes({
+    templateBytes,
+    principalBox,
+    spouseBox,
+    principalPng: params.principalPng,
+    spousePng: params.spousePng,
+  });
 }
 
 export function createSyntheticSampleSignaturePng(label: 'principal' | 'spouse'): Buffer {

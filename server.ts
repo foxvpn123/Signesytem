@@ -2,11 +2,9 @@ import 'dotenv/config';
 import express, { type Express } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getDb } from './server/db.ts';
 import { registerApiRoutes } from './server/routes.ts';
 
 export function createApp(): Express {
-  getDb();
   const app = express();
   app.set('trust proxy', true);
 
@@ -51,7 +49,7 @@ async function startServer(): Promise<void> {
   });
 }
 
-if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+if (process.env.NODE_ENV !== 'test' && !process.env.VITEST && process.env.VERCEL !== '1') {
   startServer().catch((err) => {
     console.error('Server failed to start:', err);
     process.exit(1);

@@ -9,6 +9,7 @@ export function PendingApprovalPage() {
     actor,
     firebaseUser,
     loading,
+    profileError,
     refreshProfile,
     resendVerificationEmail,
     completeGoogleAgentRegistration,
@@ -38,10 +39,49 @@ export function PendingApprovalPage() {
     }
   }, [actor, firebaseUser, loading, navigate]);
 
-  if (loading || !actor) {
+  if (loading) {
     return (
       <div className="min-h-screen bg-[#F8F9FA] flex items-center justify-center p-6 text-sm text-neutral-500">
         Checking account status...
+      </div>
+    );
+  }
+
+  if (!actor) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] flex items-center justify-center p-4 sm:p-6">
+        <div className="max-w-md w-full bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-6 h-6 text-[#A61C3C] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h1 className="text-lg font-bold text-neutral-900">Unable to Verify Account Status</h1>
+              <p className="text-sm text-neutral-600">
+                {profileError || 'The SignFlow backend could not verify your session.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-between pt-2">
+            <button
+              type="button"
+              onClick={() => refreshProfile()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#7A1228] hover:bg-[#610D1F] rounded-lg"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await logout();
+                navigate('/login');
+              }}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-neutral-600 hover:text-[#A61C3C]"
+            >
+              <LogOut className="w-4 h-4" />
+              Sign Out
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

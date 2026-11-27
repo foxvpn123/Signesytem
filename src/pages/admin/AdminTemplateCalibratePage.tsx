@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Eye, FileCheck2, Save } from 'lucide-react';
+import { onIdTokenChanged } from 'firebase/auth';
 import { AppShell } from '../../components/AppShell';
 import { PdfCanvasViewer } from '../../components/PdfCanvasViewer';
 import { useToast } from '../../components/ToastProvider';
 import { auth } from '../../lib/firebase';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, buildApiUrl } from '../../lib/api';
 
 interface BoxCoords {
   normX: number;
@@ -58,7 +59,18 @@ export function AdminTemplateCalibratePage() {
   const [dragState, setDragState] = useState<DragMode>(null);
 
   useEffect(() => {
-    auth.currentUser?.getIdToken().then((t) => setAuthHeader(`Bearer ${t}`));
+    const unsubscribe = onIdTokenChanged(auth, async (user) => {
+      if (user) {
+        const token = await user.getIdToken();
+        setAuthHeader(`Bearer ${token}`);
+      } else {
+        setAuthHeader(undefined);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
     apiRequest<{ templates: TemplateDetail[] }>('/api/admin/templates').then((res) => {
       setTemplates(res.templates);
       const paramId = searchParams.get('templateId');
@@ -306,7 +318,7 @@ export function AdminTemplateCalibratePage() {
           >
             {selectedId && authHeader && (
               <PdfCanvasViewer
-                sourceUrl={`/api/admin/templates/${selectedId}/pdf`}
+                sourceUrl={buildApiUrl(`/api/admin/templates/${selectedId}/pdf`)}
                 authHeader={authHeader}
                 scale={1.5}
               />

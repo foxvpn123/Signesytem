@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PdfCanvasViewer } from '../components/PdfCanvasViewer';
+import { buildApiUrl } from '../lib/api';
 
 type Lang = 'en' | 'si' | 'ta';
 
@@ -146,7 +147,7 @@ export function CustomerSignPage() {
     }
     let cancelled = false;
     setLoading(true);
-    fetch(`/api/sign/${encodeURIComponent(token)}`)
+    fetch(buildApiUrl(`/api/sign/${encodeURIComponent(token)}`))
       .then(async (res) => {
         const data = await res.json();
         if (!res.ok) {
@@ -243,7 +244,7 @@ export function CustomerSignPage() {
     setSubmitError(null);
     try {
       const dataUrl = padRef.current.toDataURL('image/png');
-      const res = await fetch(`/api/sign/${encodeURIComponent(token)}`, {
+      const res = await fetch(buildApiUrl(`/api/sign/${encodeURIComponent(token)}`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -435,7 +436,7 @@ export function CustomerSignPage() {
             <div className="flex-1 overflow-y-auto bg-neutral-100 p-3 sm:p-5">
               <div className="max-w-2xl mx-auto border border-neutral-300 bg-white">
                 <PdfCanvasViewer
-                  sourceUrl={`/api/sign/${encodeURIComponent(token || '')}/document`}
+                  sourceUrl={buildApiUrl(`/api/sign/${encodeURIComponent(token || '')}/document`)}
                   scale={1.5}
                 />
               </div>

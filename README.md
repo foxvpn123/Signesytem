@@ -11,24 +11,36 @@ Janashakthi SignFlow is an internal digital signature collection, compliance rev
   - **Customer / Spouse**: Zero-login mobile-first public signing page (`/sign/:token`) with English, Sinhala, and Tamil instructions, official declaration PDF viewer (`PDF.js`), consent acknowledgment, and responsive `SignaturePad` capture.
 - **Security & Compliance**:
   - Cryptographically random 256-bit signing tokens stored strictly as salted SHA-256 hashes.
-  - Atomic SQLite transactions preventing duplicate submissions, replay attacks, and duplicate agent codes.
-  - Private server filesystem storage (`storage/private/`) with 60-second HMAC-signed download URLs.
+  - Atomic backend transactions preventing duplicate submissions, replay attacks, and duplicate agent codes.
+  - Persistent Cloud Firestore + Private Cloud Storage (`private/templates/`, `private/signatures/`, `private/generated/`) in production via Firebase Admin SDK, with 60-second HMAC-signed download URLs.
   - Live production customer signing defaults to **disabled** (`productionSigningEnabled: false`) pending Legal, Compliance, and InfoSec approval.
 
 ## Environment Variables
 
-Copy `.env.example` to `.env` if running outside AI Studio:
+Copy `.env.example` to `.env` for local development or configure in **Vercel Project Settings → Environment Variables**:
 
-- `APP_URL`: Public base URL for generated signing links.
+- `APP_URL`: Public production URL where this app is hosted (e.g., `https://signflow-three-omega.vercel.app`).
 - `ADMIN_BOOTSTRAP_EMAIL`: Verified email address for the initial system administrator (default: `foxvpninternet@gmail.com`).
-- `SIGNFLOW_TOKEN_PEPPER`: Optional server secret for token hashing and short-lived download HMAC signatures.
+- `SIGNFLOW_TOKEN_PEPPER`: **Required in production** — cryptographically random secret (>=32 hex chars) used to salt signing token hashes and sign 60-second PDF download URLs across serverless invocations.
+- `FIREBASE_SERVICE_ACCOUNT_JSON`: **Required in production** — Firebase Service Account JSON (raw or base64-encoded), OR configure `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` individually.
+- `FIREBASE_PROJECT_ID`: Firebase project ID (`wise-tine-gzp2g`).
+- `FIREBASE_DATABASE_ID`: Named Firestore database ID (`ai-studio-8189e17b-4a93-4b50-81ca-04915dea04fa`).
+- `FIREBASE_STORAGE_BUCKET`: Private Firebase Cloud Storage bucket (`wise-tine-gzp2g.firebasestorage.app`).
+- `VITE_API_BASE_URL`: Optional frontend API base URL override (leave unset when frontend and `/api/*` share the same Vercel domain).
 
 ## Firebase Setup Instructions
 
-1. Firebase configuration is loaded from `firebase-applet-config.json`.
+1. Firebase client and database metadata is loaded from `firebase-applet-config.json`.
 2. Firestore security rules are defined in `firestore.rules` (validated with `@firebase/eslint-plugin-security-rules`) and schema definitions are tracked in `firebase-blueprint.json`.
-3. **Email/Password Sign-In Provider**: If agents will register using Email & Password (in addition to Google Sign-In), enable **Email/Password** in Firebase Console &rarr; Authentication &rarr; Sign-in method.
-4. **Admin Bootstrap**: Sign in with the verified email configured in `ADMIN_BOOTSTRAP_EMAIL` (`foxvpninternet@gmail.com`). Public registration as an administrator is blocked.
+3. **Authorized Domains**: Add your production domain (e.g., `signflow-three-omega.vercel.app`) in Firebase Console → Authentication → Settings → Authorized domains.
+4. **Email/Password & Google Sign-In**: Enable **Email/Password** (and **Google** if used) in Firebase Console → Authentication → Sign-in method.
+5. **Cloud Storage**: Ensure the Firebase Storage bucket (`wise-tine-gzp2g.firebasestorage.app`) is provisioned so the Admin SDK can store templates, signatures, and generated PDFs privately.
+6. **Admin Bootstrap**: Sign in with the verified email configured in `ADMIN_BOOTSTRAP_EMAIL` (`foxvpninternet@gmail.com`). Public registration as an administrator is blocked.
+
+## Vercel Deployment Architecture
+
+- `vercel.json` builds the Vite SPA into `dist/` and routes `/api` and `/api/(.*)` directly to the Node.js Express serverless function entrypoint `api/index.ts`, while non-API routes fall back to `index.html`.
+- Verify deployment health at `GET /api/health` after deploying environment variables.
 
 ## Local Development, Testing & Deployment
 
@@ -43,7 +55,7 @@ npm run dev
 npm run lint
 npx eslint firestore.rules
 
-# Run automated integration & PDF pixel-preservation test suite
+# Run automated integration & deployment test suites
 npm test
 
 # Build production bundle

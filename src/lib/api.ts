@@ -1,5 +1,14 @@
 import { auth } from './firebase';
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '';
+export const API_BASE_URL = RAW_API_BASE.replace(/\/+$/, '');
+
+export function buildApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE_URL}${normalized}`;
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -26,7 +35,7 @@ export async function apiRequest<T>(
     reqHeaders.set('Authorization', `Bearer ${token}`);
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(buildApiUrl(path), {
     ...rest,
     headers: reqHeaders,
   });

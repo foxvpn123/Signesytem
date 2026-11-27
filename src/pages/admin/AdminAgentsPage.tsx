@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { Search, X } from 'lucide-react';
 import { AppShell } from '../../components/AppShell';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { StatusLabel } from '../../components/StatusLabel';
 import { useToast } from '../../components/ToastProvider';
 import { apiRequest } from '../../lib/api';
-import { db } from '../../lib/firebase';
 
 interface AgentRow {
   uid: string;
@@ -84,20 +82,6 @@ export function AdminAgentsPage({ pendingOnly = false }: { pendingOnly?: boolean
           rejectionReason: actionTarget.nextStatus === 'rejected' ? rejectionReason : undefined,
         }),
       });
-
-      // Mirror status update in Firestore if docs exist
-      try {
-        await updateDoc(doc(db, 'agents', actionTarget.agent.uid), {
-          status: actionTarget.nextStatus,
-          updatedAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, 'users', actionTarget.agent.uid), {
-          status: actionTarget.nextStatus,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Non-blocking if agent registered before Firestore mirror
-      }
 
       showToast(
         `Agent ${actionTarget.agent.agent_code} updated to ${actionTarget.nextStatus}.`,

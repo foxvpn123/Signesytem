@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, Printer, X } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, buildApiUrl } from '../lib/api';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
 
 interface PdfPreviewModalProps {
@@ -31,7 +31,7 @@ export function PdfPreviewModal({ open, documentId, requestId, onClose }: PdfPre
     })
       .then((res) => {
         if (!cancelled) {
-          setStreamUrl(res.url);
+          setStreamUrl(buildApiUrl(res.url));
           setFilename(res.filename);
           setLoading(false);
         }
@@ -56,7 +56,7 @@ export function PdfPreviewModal({ open, documentId, requestId, onClose }: PdfPre
       method: 'POST',
     });
     const link = document.createElement('a');
-    link.href = `${res.url}?download=1`;
+    link.href = `${buildApiUrl(res.url)}?download=1`;
     link.download = res.filename;
     document.body.appendChild(link);
     link.click();
@@ -68,7 +68,7 @@ export function PdfPreviewModal({ open, documentId, requestId, onClose }: PdfPre
     const res = await apiRequest<{ url: string }>(`/api/documents/${documentId}/download-token`, {
       method: 'POST',
     });
-    const pdfRes = await fetch(res.url);
+    const pdfRes = await fetch(buildApiUrl(res.url));
     const blob = await pdfRes.blob();
     const blobUrl = URL.createObjectURL(blob);
     const iframe = document.createElement('iframe');
