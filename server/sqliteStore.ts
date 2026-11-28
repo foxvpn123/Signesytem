@@ -9,6 +9,7 @@ import {
   type SystemSettingsRecord,
 } from './db.ts';
 import { loadVerifiedTemplateBytes, resolvePrivateFilePath } from './pdf.ts';
+import { mergeCompactDefaultsIfLegacy } from './shared.ts';
 import type {
   ActorIdentityInput,
   AgentAuthRecord,
@@ -187,6 +188,15 @@ export class SqliteSignFlowStore implements SignFlowStore {
     return null;
   }
 
+  async hasAnyProfileForUidOrEmail(uid: string, email: string): Promise<boolean> {
+    const db = getDb();
+    const normalizedEmail = email.trim().toLowerCase();
+    const u = db.prepare('SELECT uid FROM users WHERE uid = ? OR LOWER(email) = ? LIMIT 1').get(uid, normalizedEmail);
+    if (u) return true;
+    const a = db.prepare('SELECT uid FROM agents WHERE uid = ? OR LOWER(email) = ? LIMIT 1').get(uid, normalizedEmail);
+    return Boolean(a);
+  }
+
   async setLocalPasswordHash(uid: string, password: string): Promise<void> {
     const db = getDb();
     const salt = crypto.randomBytes(16).toString('hex');
@@ -212,7 +222,19 @@ export class SqliteSignFlowStore implements SignFlowStore {
 
   async getSettings(): Promise<SystemSettingsRecord> {
     const db = getDb();
-    return db.prepare('SELECT * FROM system_settings WHERE setting_id = ?').get('global') as SystemSettingsRecord;
+    const row = db.prepare('SELECT * FROM system_settings WHERE setting_id = ?').get('global') as SystemSettingsRecord;
+    let parsed: string[] = [];
+    try {
+      const json = JSON.parse(row.agent_code_patterns_json);
+      if (Array.isArray(json)) parsed = json.filter((p): p is string => typeof p === 'string');
+    } catch {
+      parsed = [];
+    }
+    const { patterns } = mergeCompactDefaultsIfLegacy(parsed, row.updated_by);
+    return {
+      ...row,
+      agent_code_patterns_json: JSON.stringify(patterns),
+    };
   }
 
   async updateSettings(params: {

@@ -716,4 +716,42 @@ describe('Janashakthi SignFlow — End-to-End Security, Workflow & PDF Preservat
     expect(saw429).toBe(true);
     resetRateLimiterForTesting();
   });
+
+  it('11. Compact agent code (AGL00004545) and sanitized 400 error handling work on SQLite store', async () => {
+    resetRateLimiterForTesting();
+
+    const regCompact = await fetch(`${baseUrl}/api/auth/agent-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Compact Code Agent',
+        agentCode: ' agl00004545 ',
+        email: 'compact.agent@janashakthi.test',
+        mobile: '0704303045',
+        password: 'CompactPassword123!',
+        confirmPassword: 'CompactPassword123!',
+      }),
+    });
+    expect(regCompact.status).toBe(201);
+    const compactBody = await regCompact.json();
+    expect(compactBody.agentCode).toBe('AGL00004545');
+    expect(compactBody.status).toBe('pending_approval');
+
+    const badCode = await fetch(`${baseUrl}/api/auth/agent-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Bad Code Agent',
+        agentCode: '$$bad$$',
+        email: 'bad.code@janashakthi.test',
+        mobile: '0704303046',
+        password: 'CompactPassword123!',
+        confirmPassword: 'CompactPassword123!',
+      }),
+    });
+    expect(badCode.status).toBe(400);
+    expect((await badCode.json()).code).toBe('INVALID_AGENT_CODE');
+
+    resetRateLimiterForTesting();
+  });
 });

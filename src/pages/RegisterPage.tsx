@@ -119,7 +119,7 @@ export function RegisterPage() {
                   autoCapitalize="characters"
                   value={agentCode}
                   onChange={(e) => setAgentCode(e.target.value)}
-                  placeholder="AGL/L/12345"
+                  placeholder="AGL00004545 or AGL/L/12345"
                   className="w-full px-3.5 py-2.5 text-sm font-mono uppercase border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#7A1228]/20 focus:border-[#7A1228]"
                 />
               </div>
@@ -214,7 +214,7 @@ export function RegisterPage() {
             </div>
 
             <p className="text-xs text-neutral-500">
-              Supported company agent code formats include AGL/L/12345, JLI/WP/0451, and branch-prefixed codes. After approval, sign in with your Agent Code and Password.
+              Supported company agent code formats include AGL00004545, AGL/L/12345, JLI/WP/0451, and branch-prefixed codes. After approval, sign in with your Agent Code and Password.
             </p>
 
             <button

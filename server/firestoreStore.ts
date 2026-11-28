@@ -6,6 +6,7 @@ import {
   DEFAULT_AGENT_CODE_PATTERNS,
   DEFAULT_PRINCIPAL_BOX,
   DEFAULT_SPOUSE_BOX,
+  mergeCompactDefaultsIfLegacy,
   normalizeAgentCode,
   sha256Buffer,
   type PdfTemplateRecord,
@@ -17,6 +18,7 @@ import {
   getAdminStorageBucket,
   isFirebaseAdminConfigured,
 } from './firebaseAdmin.ts';
+import { logServerWarn } from './logger.ts';
 import { TemplateConfigError } from './pdf.ts';
 import type {
   ActorIdentityInput,
@@ -147,7 +149,7 @@ export class FirestoreSignFlowStore implements SignFlowStore {
     if (this.initialized) return;
     const db = this.firestore;
 
-    // 1. Ensure global system_settings document exists
+    // 1. Ensure global system_settings document exists (and transparently upgrade legacy bootstrap patterns)
     const settingsRef = db.collection('system_settings').doc('global');
     const settingsSnap = await settingsRef.get();
     if (!settingsSnap.exists) {
@@ -161,51 +163,73 @@ export class FirestoreSignFlowStore implements SignFlowStore {
         updatedBy: 'system_bootstrap',
         updatedAt: FieldValue.serverTimestamp(),
       });
+    } else {
+      const existingData = settingsSnap.data() || {};
+      const existingPatterns = Array.isArray(existingData.agentCodePatterns)
+        ? existingData.agentCodePatterns.filter((p): p is string => typeof p === 'string')
+        : [];
+      const merged = mergeCompactDefaultsIfLegacy(
+        existingPatterns,
+        typeof existingData.updatedBy === 'string' ? existingData.updatedBy : null
+      );
+      if (merged.upgraded) {
+        await settingsRef.set(
+          {
+            agentCodePatterns: merged.patterns,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
     }
 
-    // 2. Ensure at least one active template exists
-    const templatesSnap = await db.collection('pdf_templates').limit(20).get();
-    const hasActive = templatesSnap.docs.some((d) => Boolean(d.data().isActive));
-    if (!hasActive && templatesSnap.empty) {
-      const sourcePath = resolveBundledTemplatePath();
-      if (sourcePath) {
-        const pdfBytes = fs.readFileSync(sourcePath);
-        const checksum = sha256Buffer(pdfBytes);
-        const storagePath = 'private/templates/tpl_janashakthi_v1.pdf';
-        await this.bucket.file(storagePath).save(pdfBytes, {
-          contentType: 'application/pdf',
-          resumable: false,
-          metadata: {
-            cacheControl: 'private, no-store',
-            metadata: { checksumSha256: checksum, templateId: 'tpl_janashakthi_v1' },
-          },
-        });
+    // 2. Ensure at least one active template exists (isolate Storage failure so auth routes remain available)
+    try {
+      const templatesSnap = await db.collection('pdf_templates').limit(20).get();
+      const hasActive = templatesSnap.docs.some((d) => Boolean(d.data().isActive));
+      if (!hasActive && templatesSnap.empty) {
+        const sourcePath = resolveBundledTemplatePath();
+        if (sourcePath) {
+          const pdfBytes = fs.readFileSync(sourcePath);
+          const checksum = sha256Buffer(pdfBytes);
+          const storagePath = 'private/templates/tpl_janashakthi_v1.pdf';
+          await this.bucket.file(storagePath).save(pdfBytes, {
+            contentType: 'application/pdf',
+            resumable: false,
+            metadata: {
+              cacheControl: 'private, no-store',
+              metadata: { checksumSha256: checksum, templateId: 'tpl_janashakthi_v1' },
+            },
+          });
 
-        await db.collection('pdf_templates').doc('tpl_janashakthi_v1').set({
-          templateId: 'tpl_janashakthi_v1',
-          name: 'Janashakthi Official Signature Card (Signacher card .pdf)',
-          version: 1,
-          storagePath,
-          checksumSha256: checksum,
-          pageWidth: 595.28,
-          pageHeight: 841.89,
-          rotation: 0,
-          principalBox: DEFAULT_PRINCIPAL_BOX,
-          spouseBox: DEFAULT_SPOUSE_BOX,
-          isActive: true,
-          updatedBy: 'system_bootstrap',
-          createdAt: FieldValue.serverTimestamp(),
-        });
+          await db.collection('pdf_templates').doc('tpl_janashakthi_v1').set({
+            templateId: 'tpl_janashakthi_v1',
+            name: 'Janashakthi Official Signature Card (Signacher card .pdf)',
+            version: 1,
+            storagePath,
+            checksumSha256: checksum,
+            pageWidth: 595.28,
+            pageHeight: 841.89,
+            rotation: 0,
+            principalBox: DEFAULT_PRINCIPAL_BOX,
+            spouseBox: DEFAULT_SPOUSE_BOX,
+            isActive: true,
+            updatedBy: 'system_bootstrap',
+            createdAt: FieldValue.serverTimestamp(),
+          });
 
-        await this.recordAuditEvent({
-          actorUid: 'system',
-          actorRole: 'system',
-          action: 'TEMPLATE_BOOTSTRAPPED',
-          targetType: 'pdf_template',
-          targetId: 'tpl_janashakthi_v1',
-          details: { checksum, version: 1 },
-        });
+          await this.recordAuditEvent({
+            actorUid: 'system',
+            actorRole: 'system',
+            action: 'TEMPLATE_BOOTSTRAPPED',
+            targetType: 'pdf_template',
+            targetId: 'tpl_janashakthi_v1',
+            details: { checksum, version: 1 },
+          });
+        }
       }
+    } catch (err) {
+      logServerWarn('TEMPLATE_STORAGE_BOOTSTRAP_FAILED', { templateId: 'tpl_janashakthi_v1' }, err);
     }
 
     this.initialized = true;
@@ -226,8 +250,13 @@ export class FirestoreSignFlowStore implements SignFlowStore {
         productionSigningEnabled = settings.production_signing_enabled === 1;
         databaseOk = true;
 
-        const [bucketExists] = await this.bucket.exists();
-        storageOk = Boolean(bucketExists);
+        try {
+          const [bucketExists] = await this.bucket.exists();
+          storageOk = Boolean(bucketExists);
+        } catch (err) {
+          storageOk = false;
+          logServerWarn('HEALTHCHECK_STORAGE_FAILED', undefined, err);
+        }
 
         const tpl = await this.getActiveTemplate();
         if (tpl) {
@@ -235,12 +264,14 @@ export class FirestoreSignFlowStore implements SignFlowStore {
           try {
             await this.readTemplateBytes(tpl);
             templateConfigured = true;
-          } catch {
+          } catch (err) {
             templateConfigured = false;
+            logServerWarn('HEALTHCHECK_TEMPLATE_FAILED', { templateId: tpl.template_id }, err);
           }
         }
-      } catch {
+      } catch (err) {
         databaseOk = false;
+        logServerWarn('HEALTHCHECK_FIRESTORE_FAILED', undefined, err);
       }
     }
 
@@ -459,12 +490,36 @@ export class FirestoreSignFlowStore implements SignFlowStore {
     return null;
   }
 
+  async hasAnyProfileForUidOrEmail(uid: string, email: string): Promise<boolean> {
+    const db = this.firestore;
+    const normalizedEmail = email.trim().toLowerCase();
+    const emailLockRef = db.collection('agent_email_locks').doc(encodeLockId(normalizedEmail));
+    const [userSnap, agentSnap, adminSnap, emailLockSnap, agentsByEmailSnap] = await Promise.all([
+      db.collection('users').doc(uid).get(),
+      db.collection('agents').doc(uid).get(),
+      db.collection('admins').doc(uid).get(),
+      emailLockRef.get(),
+      db.collection('agents').where('email', '==', normalizedEmail).limit(1).get(),
+    ]);
+    return (
+      userSnap.exists ||
+      agentSnap.exists ||
+      adminSnap.exists ||
+      emailLockSnap.exists ||
+      !agentsByEmailSnap.empty
+    );
+  }
+
   async getSettings(): Promise<SystemSettingsRecord> {
     const snap = await this.firestore.collection('system_settings').doc('global').get();
     const d = snap.data() || {};
-    const patterns = Array.isArray(d.agentCodePatterns)
+    const rawPatterns = Array.isArray(d.agentCodePatterns)
       ? d.agentCodePatterns.filter((p): p is string => typeof p === 'string')
       : DEFAULT_AGENT_CODE_PATTERNS;
+    const { patterns } = mergeCompactDefaultsIfLegacy(
+      rawPatterns,
+      typeof d.updatedBy === 'string' ? d.updatedBy : null
+    );
 
     return {
       setting_id: 'global',

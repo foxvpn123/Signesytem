@@ -1,7 +1,9 @@
 import {
+  FirebaseConfigurationError,
   hasExplicitServiceAccountEnv,
   isProductionEnvironment,
 } from './firebaseAdmin.ts';
+import { logServerError } from './logger.ts';
 import type { PdfTemplateRecord, SignatureBoxConfig, SystemSettingsRecord } from './shared.ts';
 
 export interface ActorIdentityInput {
@@ -55,6 +57,7 @@ export interface SignFlowStore {
   resolveActor(verified: ActorIdentityInput, bootstrapAdminEmail: string): Promise<VerifiedActorRecord>;
   lookupAgentByCode(normalizedCode: string): Promise<AgentAuthRecord | null>;
   findAgentConflict(normalizedCode: string, email: string): Promise<'CODE_EXISTS' | 'EMAIL_EXISTS' | null>;
+  hasAnyProfileForUidOrEmail(uid: string, email: string): Promise<boolean>;
   setLocalPasswordHash?(uid: string, password: string): Promise<void>;
   verifyLocalPassword?(uid: string, password: string): Promise<boolean>;
   getSettings(): Promise<SystemSettingsRecord>;
@@ -287,9 +290,16 @@ export function shouldUseFirebaseStore(): boolean {
 }
 
 export async function getStore(): Promise<SignFlowStore> {
+  const useFirebase = shouldUseFirebaseStore();
+  if (!useFirebase && isProductionEnvironment()) {
+    throw new FirebaseConfigurationError(
+      'SQLite fallback is disabled in production. Configure Firebase Admin credentials.'
+    );
+  }
+
   if (!activeStorePromise) {
     activeStorePromise = (async () => {
-      if (shouldUseFirebaseStore()) {
+      if (useFirebase) {
         const { FirestoreSignFlowStore } = await import('./firestoreStore.ts');
         const store = new FirestoreSignFlowStore();
         await store.init();
@@ -305,6 +315,7 @@ export async function getStore(): Promise<SignFlowStore> {
     return await activeStorePromise;
   } catch (err) {
     activeStorePromise = null;
+    logServerError('STORE_INIT_FAILED', err, { backend: useFirebase ? 'firebase' : 'sqlite' });
     throw err;
   }
 }

@@ -8,6 +8,7 @@ import {
   DEFAULT_SPOUSE_BOX,
   getPrivateDir,
   getStorageRoot,
+  mergeCompactDefaultsIfLegacy,
   normalizeAgentCode,
   sha256Buffer,
   sha256Text,
@@ -230,8 +231,8 @@ function bootstrapDefaults(db: Database.Database): void {
   const now = new Date().toISOString();
 
   const existingSettings = db
-    .prepare('SELECT setting_id FROM system_settings WHERE setting_id = ?')
-    .get('global');
+    .prepare('SELECT setting_id, agent_code_patterns_json, updated_by FROM system_settings WHERE setting_id = ?')
+    .get('global') as { setting_id: string; agent_code_patterns_json: string; updated_by: string | null } | undefined;
   if (!existingSettings) {
     db.prepare(
       `INSERT INTO system_settings (
@@ -245,6 +246,22 @@ function bootstrapDefaults(db: Database.Database): void {
       'system_bootstrap',
       now
     );
+  } else {
+    let parsedPatterns: string[] = [];
+    try {
+      const json = JSON.parse(existingSettings.agent_code_patterns_json);
+      if (Array.isArray(json)) parsedPatterns = json.filter((p): p is string => typeof p === 'string');
+    } catch {
+      parsedPatterns = [];
+    }
+    const merged = mergeCompactDefaultsIfLegacy(parsedPatterns, existingSettings.updated_by);
+    if (merged.upgraded) {
+      db.prepare('UPDATE system_settings SET agent_code_patterns_json = ?, updated_at = ? WHERE setting_id = ?').run(
+        JSON.stringify(merged.patterns),
+        now,
+        'global'
+      );
+    }
   }
 
   const existingTemplate = db

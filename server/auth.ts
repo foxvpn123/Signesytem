@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  classifyFirebaseError,
   FirebaseConfigurationError,
   getAdminAuthForTokenVerification,
   isProductionEnvironment,
 } from './firebaseAdmin.ts';
+import { logServerError, logServerWarn } from './logger.ts';
 import { getStore, type VerifiedActorRecord } from './store.ts';
 
 export type VerifiedActor = VerifiedActorRecord;
@@ -90,14 +92,21 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
         req.actor = await resolveActorFromStore(verified);
         next();
       } catch (err) {
+        logServerError('AUTH_PROFILE_RESOLUTION_FAILED', err, { path: req.path });
         if (err instanceof FirebaseConfigurationError) {
           res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
+          return;
+        }
+        const classified = classifyFirebaseError(err);
+        if (classified) {
+          res.status(classified.status).json({ error: classified.message, code: classified.code });
           return;
         }
         res.status(500).json({ error: 'Unable to resolve authenticated user profile.' });
       }
     })
-    .catch(() => {
+    .catch((err) => {
+      logServerWarn('AUTH_TOKEN_VERIFICATION_FAILED', { path: req.path }, err);
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
     });
 }

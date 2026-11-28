@@ -48,12 +48,45 @@ export interface SystemSettingsRecord {
   updated_at: string;
 }
 
-export const DEFAULT_AGENT_CODE_PATTERNS = [
+export const LEGACY_DEFAULT_AGENT_CODE_PATTERNS = [
   '^AGL/[A-Z]/[0-9]{3,8}$',
   '^AGL/[A-Z0-9]{1,6}(/[0-9]{2,8})?$',
   '^JLI/[A-Z0-9]{2,8}/[0-9]{2,8}$',
   '^[A-Z]{2,6}/[A-Z0-9]{1,6}(/[A-Z0-9]{1,8})?$',
 ];
+
+export const COMPACT_AGENT_CODE_PATTERNS = [
+  '^AGL[0-9]{4,12}$',
+  '^JLI[0-9]{4,12}$',
+  '^[A-Z]{2,6}[0-9]{4,12}$',
+];
+
+export const DEFAULT_AGENT_CODE_PATTERNS = [
+  ...LEGACY_DEFAULT_AGENT_CODE_PATTERNS,
+  ...COMPACT_AGENT_CODE_PATTERNS,
+];
+
+export function mergeCompactDefaultsIfLegacy(
+  patterns: string[],
+  updatedBy?: string | null
+): { patterns: string[]; upgraded: boolean } {
+  const clean = patterns.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+  if (clean.length === 0) {
+    return { patterns: [...DEFAULT_AGENT_CODE_PATTERNS], upgraded: true };
+  }
+  const hasCompact = COMPACT_AGENT_CODE_PATTERNS.some((p) => clean.includes(p));
+  if (hasCompact) {
+    return { patterns: clean, upgraded: false };
+  }
+  const isPureLegacyBootstrap =
+    updatedBy === 'system_bootstrap' ||
+    clean.every((p) => LEGACY_DEFAULT_AGENT_CODE_PATTERNS.includes(p));
+  if (!isPureLegacyBootstrap) {
+    return { patterns: clean, upgraded: false };
+  }
+  const merged = Array.from(new Set([...clean, ...COMPACT_AGENT_CODE_PATTERNS]));
+  return { patterns: merged, upgraded: true };
+}
 
 export const DEFAULT_PRINCIPAL_BOX: SignatureBoxConfig = {
   normX: 0.1274,

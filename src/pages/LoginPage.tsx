@@ -89,7 +89,7 @@ export function LoginPage() {
                   autoCapitalize="characters"
                   value={agentCode}
                   onChange={(e) => setAgentCode(e.target.value)}
-                  placeholder="AGL/L/12345"
+                  placeholder="AGL00004545 or AGL/L/12345"
                   className="w-full pl-9 pr-3.5 py-2.5 text-sm font-mono uppercase border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#7A1228]/20 focus:border-[#7A1228]"
                 />
               </div>

@@ -41,14 +41,21 @@ export async function apiRequest<T>(
   });
 
   if (!response.ok) {
-    let message = `Request failed (${response.status})`;
+    let message =
+      response.status >= 500
+        ? 'The registration/authentication server is temporarily unavailable. Please try again shortly or contact an administrator.'
+        : `Request failed (${response.status}).`;
     let code: string | undefined;
     try {
       const payload = await response.json();
-      if (payload?.error) message = payload.error;
-      if (payload?.code) code = payload.code;
+      if (typeof payload?.error === 'string' && payload.error.trim().length > 0) {
+        message = payload.error;
+      }
+      if (typeof payload?.code === 'string' && payload.code.trim().length > 0) {
+        code = payload.code;
+      }
     } catch {
-      // ignore non-json error body
+      // ignore non-json error body (never surface raw HTML/stack traces)
     }
     throw new ApiError(message, response.status, code);
   }

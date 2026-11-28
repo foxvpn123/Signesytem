@@ -24,16 +24,21 @@ import {
   type SignatureBoxConfig,
 } from './shared.ts';
 import {
+  classifyFirebaseError,
   createFirebaseAuthUser,
   createFirebaseCustomToken,
   deleteFirebaseAuthUser,
   FirebaseAuthError,
   FirebaseConfigurationError,
+  getFirebaseAdminDiagnostics,
+  getFirebaseAuthUserByEmail,
   isFirebaseAdminConfigured,
   isProductionEnvironment,
   sendPasswordResetWithFirebaseAuth,
+  updateFirebaseAuthUser,
   verifyPasswordWithFirebaseAuth,
 } from './firebaseAdmin.ts';
+import { logServerError, logServerInfo, logServerWarn } from './logger.ts';
 import {
   createSyntheticSampleSignaturePng,
   generateSignatureCardPdfFromBytes,
@@ -184,6 +189,7 @@ export function registerApiRoutes(app: Express): void {
     asyncHandler(async (_req: Request, res: Response) => {
       const pepperOk = isTokenPepperConfigured();
       const firebaseConfigured = isFirebaseAdminConfigured();
+      const firebaseDiagnostics = getFirebaseAdminDiagnostics();
       const envName = isProductionEnvironment() ? 'production' : process.env.NODE_ENV || 'development';
 
       try {
@@ -203,17 +209,24 @@ export function registerApiRoutes(app: Express): void {
             tokenPepperConfigured: pepperOk,
             templateConfigured: health.templateConfigured,
           },
+          firebase: firebaseDiagnostics,
           templateConfigured: health.templateConfigured,
           productionSigningEnabled: health.productionSigningEnabled,
           activeTemplateVersion: health.activeTemplateVersion,
           timestamp: new Date().toISOString(),
         });
-      } catch {
+      } catch (err) {
+        logServerError('HEALTH_CHECK_FAILED', err, {
+          backend: isProductionEnvironment() ? 'firebase' : 'unknown',
+          firebaseConfigured,
+        });
+        const classified = classifyFirebaseError(err);
         res.status(503).json({
           ok: false,
           status: 'degraded',
           backend: isProductionEnvironment() ? 'firebase' : 'unknown',
           environment: envName,
+          ...(classified ? { code: classified.code, error: classified.message } : {}),
           checks: {
             database: false,
             storage: false,
@@ -221,6 +234,7 @@ export function registerApiRoutes(app: Express): void {
             tokenPepperConfigured: pepperOk,
             templateConfigured: false,
           },
+          firebase: firebaseDiagnostics,
           templateConfigured: false,
           productionSigningEnabled: false,
           activeTemplateVersion: null,
@@ -261,7 +275,10 @@ export function registerApiRoutes(app: Express): void {
     asyncHandler(async (req: Request, res: Response) => {
       const parsed = fullAgentRegisterSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid registration data.',
+          code: 'INVALID_REGISTRATION_INPUT',
+        });
         return;
       }
 
@@ -271,27 +288,10 @@ export function registerApiRoutes(app: Express): void {
       const mobile = parsed.data.mobile.trim();
 
       if (normalizedEmail === getBootstrapAdminEmail()) {
-        res.status(400).json({ error: 'Administrator email cannot be registered as a pending agent.' });
-        return;
-      }
-
-      const store = await getStore();
-      const settings = await store.getSettings();
-      if (!validateAgentCodeAgainstRules(normalizedCode, settings.agent_code_patterns_json)) {
         res.status(400).json({
-          error:
-            'Agent code format is invalid under current company validation rules (e.g., AGL/L/12345 or JLI/WP/0451).',
+          error: 'Administrator email cannot be registered as a pending agent.',
+          code: 'ADMIN_EMAIL_RESERVED',
         });
-        return;
-      }
-
-      const conflict = await store.findAgentConflict(normalizedCode, normalizedEmail);
-      if (conflict === 'CODE_EXISTS') {
-        res.status(409).json({ error: 'This agent code is already registered to another account.' });
-        return;
-      }
-      if (conflict === 'EMAIL_EXISTS') {
-        res.status(409).json({ error: 'This email address is already registered.' });
         return;
       }
 
@@ -299,14 +299,106 @@ export function registerApiRoutes(app: Express): void {
       let createdFirebaseUser = false;
 
       try {
-        if (store.backendName === 'firebase') {
-          const created = await createFirebaseAuthUser({
-            email: normalizedEmail,
-            password: parsed.data.password,
-            displayName: fullName,
+        const store = await getStore();
+        const settings = await store.getSettings();
+        if (!validateAgentCodeAgainstRules(normalizedCode, settings.agent_code_patterns_json)) {
+          res.status(400).json({
+            error:
+              'Agent code format is invalid under current company validation rules (e.g., AGL00004545, AGL/L/12345, or JLI/WP/0451).',
+            code: 'INVALID_AGENT_CODE',
           });
-          createdUid = created.uid;
-          createdFirebaseUser = true;
+          return;
+        }
+
+        const conflict = await store.findAgentConflict(normalizedCode, normalizedEmail);
+        if (conflict === 'CODE_EXISTS') {
+          res.status(409).json({
+            error: 'This agent code is already registered to another account.',
+            code: 'AGENT_CODE_EXISTS',
+          });
+          return;
+        }
+        if (conflict === 'EMAIL_EXISTS') {
+          res.status(409).json({
+            error: 'This email address is already registered.',
+            code: 'EMAIL_EXISTS',
+          });
+          return;
+        }
+
+        let recoveredOrphanAuth = false;
+        if (store.backendName === 'firebase') {
+          try {
+            const created = await createFirebaseAuthUser({
+              email: normalizedEmail,
+              password: parsed.data.password,
+              displayName: fullName,
+            });
+            createdUid = created.uid;
+            createdFirebaseUser = true;
+          } catch (createErr) {
+            const createCode =
+              createErr && typeof createErr === 'object' && 'code' in createErr
+                ? String((createErr as { code: unknown }).code)
+                : '';
+
+            if (createCode === 'auth/email-already-exists') {
+              // Safely recover orphaned Firebase Authentication accounts left behind by prior failed registrations
+              const existingAuth = await getFirebaseAuthUserByEmail(normalizedEmail).catch((lookupErr) => {
+                logServerWarn('AGENT_ORPHAN_AUTH_LOOKUP_FAILED', { agentCode: normalizedCode, email: normalizedEmail }, lookupErr);
+                return null;
+              });
+
+              const hasProfile = existingAuth
+                ? await store.hasAnyProfileForUidOrEmail(existingAuth.uid, normalizedEmail)
+                : true;
+              const passwordProviderOnly = existingAuth
+                ? existingAuth.providerIds.every((p) => p === 'password')
+                : false;
+
+              if (
+                existingAuth &&
+                !hasProfile &&
+                !existingAuth.emailVerified &&
+                !existingAuth.disabled &&
+                passwordProviderOnly &&
+                normalizedEmail !== getBootstrapAdminEmail()
+              ) {
+                let passwordMatches = false;
+                try {
+                  const verified = await verifyPasswordWithFirebaseAuth(normalizedEmail, parsed.data.password);
+                  passwordMatches = verified.uid === existingAuth.uid;
+                } catch (verifyErr) {
+                  if (verifyErr instanceof FirebaseConfigurationError) {
+                    throw verifyErr;
+                  }
+                  passwordMatches = false;
+                }
+
+                await updateFirebaseAuthUser(
+                  existingAuth.uid,
+                  passwordMatches
+                    ? { displayName: fullName }
+                    : { password: parsed.data.password, displayName: fullName }
+                );
+                createdUid = existingAuth.uid;
+                recoveredOrphanAuth = true;
+                logServerInfo('AGENT_ORPHAN_AUTH_RECOVERED', {
+                  uid: existingAuth.uid,
+                  agentCode: normalizedCode,
+                  email: normalizedEmail,
+                });
+              } else {
+                res.status(409).json({
+                  error: 'This email address is already registered.',
+                  code: 'EMAIL_EXISTS',
+                });
+                return;
+              }
+            } else {
+              throw createErr;
+            }
+          }
         } else {
           createdUid = `agent_${crypto.randomUUID().replace(/-/g, '')}`;
         }
@@ -328,7 +420,7 @@ export function registerApiRoutes(app: Express): void {
           await store.recordAuditEvent({
             actorUid: createdUid,
             actorRole: 'agent',
-            action: 'AGENT_REGISTERED',
+            action: recoveredOrphanAuth ? 'AGENT_ORPHAN_AUTH_RECOVERED' : 'AGENT_REGISTERED',
             targetType: 'agent',
             targetId: createdUid,
             details: { agentCode: normalizedCode },
@@ -343,32 +435,45 @@ export function registerApiRoutes(app: Express): void {
         });
       } catch (err) {
         if (createdFirebaseUser && createdUid) {
-          await deleteFirebaseAuthUser(createdUid).catch(() => {});
+          await deleteFirebaseAuthUser(createdUid).catch((delErr) => {
+            logServerWarn('AGENT_AUTH_ROLLBACK_FAILED', { uid: createdUid, agentCode: normalizedCode }, delErr);
+          });
         }
-        if (err instanceof FirebaseConfigurationError) {
-          res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
-          return;
-        }
-        const fbCode =
-          err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
-        if (fbCode === 'auth/email-already-exists') {
-          res.status(409).json({ error: 'This email address is already registered.' });
-          return;
-        }
-        if (fbCode === 'auth/invalid-password') {
-          res.status(400).json({ error: 'Password must be at least 6 characters.' });
-          return;
-        }
+
+        logServerError('AGENT_REGISTER_FAILED', err, {
+          agentCode: normalizedCode,
+          email: normalizedEmail,
+        });
+
         const msg = err instanceof Error ? err.message : '';
         if (msg === 'DUPLICATE_AGENT_CODE') {
-          res.status(409).json({ error: 'This agent code is already registered to another account.' });
+          res.status(409).json({
+            error: 'This agent code is already registered to another account.',
+            code: 'AGENT_CODE_EXISTS',
+          });
           return;
         }
         if (msg === 'DUPLICATE_EMAIL') {
-          res.status(409).json({ error: 'This email address is already registered.' });
+          res.status(409).json({
+            error: 'This email address is already registered.',
+            code: 'EMAIL_EXISTS',
+          });
           return;
         }
-        res.status(500).json({ error: 'Unable to complete agent registration.' });
+
+        const classified = classifyFirebaseError(err);
+        if (classified) {
+          res.status(classified.status).json({
+            error: classified.message,
+            code: classified.code,
+          });
+          return;
+        }
+
+        res.status(500).json({
+          error: 'Unable to complete agent registration due to an unexpected server error. Please try again.',
+          code: 'AGENT_REGISTRATION_FAILED',
+        });
       }
     })
   );
@@ -387,9 +492,22 @@ export function registerApiRoutes(app: Express): void {
 
       const normalizedCode = normalizeAgentCode(parsed.data.agentCode);
       const password = parsed.data.password;
-      const store = await getStore();
 
-      const agent = await store.lookupAgentByCode(normalizedCode);
+      let store;
+      let agent;
+      try {
+        store = await getStore();
+        agent = await store.lookupAgentByCode(normalizedCode);
+      } catch (err) {
+        logServerError('AGENT_LOGIN_LOOKUP_FAILED', err, { agentCode: normalizedCode });
+        const classified = classifyFirebaseError(err);
+        if (classified) {
+          res.status(classified.status).json({ error: classified.message, code: classified.code });
+          return;
+        }
+        throw err;
+      }
+
       if (!agent) {
         res.status(401).json({ error: 'Invalid agent code or password.' });
         return;
@@ -412,10 +530,18 @@ export function registerApiRoutes(app: Express): void {
           }
         } catch (err) {
           if (err instanceof FirebaseConfigurationError) {
+            logServerError('AGENT_LOGIN_CONFIG_ERROR', err, { agentCode: agent.agentCode });
             res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
             return;
           }
           if (err instanceof FirebaseAuthError) {
+            if (err.code === 'OPERATION_NOT_ALLOWED') {
+              res.status(503).json({
+                error: 'Email/Password authentication is not enabled in Firebase Authentication. Contact an administrator.',
+                code: 'EMAIL_PASSWORD_AUTH_DISABLED',
+              });
+              return;
+            }
             if (err.code === 'USER_DISABLED') {
               res.status(403).json({
                 error: 'Your agent account is disabled or suspended. Please contact an administrator.',
@@ -599,17 +725,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const actor = req.actor!;
-      const store = await getStore();
-      const settings = await store.getSettings();
       const normalizedCode = normalizeAgentCode(parsed.data.agentCode);
-
-      if (!validateAgentCodeAgainstRules(normalizedCode, settings.agent_code_patterns_json)) {
-        res.status(400).json({
-          error:
-            'Agent code format is invalid under current company validation rules (e.g., AGL/L/1024 or JLI/WP/0451).',
-        });
-        return;
-      }
 
       if (actor.email === getBootstrapAdminEmail() && actor.emailVerified) {
         res.status(400).json({ error: 'Bootstrap administrator account cannot be registered as a pending agent.' });
@@ -617,6 +733,18 @@ export function registerApiRoutes(app: Express): void {
       }
 
       try {
+        const store = await getStore();
+        const settings = await store.getSettings();
+
+        if (!validateAgentCodeAgainstRules(normalizedCode, settings.agent_code_patterns_json)) {
+          res.status(400).json({
+            error:
+              'Agent code format is invalid under current company validation rules (e.g., AGL00004545, AGL/L/12345, or JLI/WP/0451).',
+            code: 'INVALID_AGENT_CODE',
+          });
+          return;
+        }
+
         const result = await store.registerAgent({
           uid: actor.uid,
           email: actor.email,
@@ -642,16 +770,25 @@ export function registerApiRoutes(app: Express): void {
           agentCode: normalizedCode,
         });
       } catch (err) {
+        logServerError('LEGACY_AGENT_REGISTER_FAILED', err, { agentCode: normalizedCode });
         const msg = err instanceof Error ? err.message : '';
         if (msg === 'DUPLICATE_AGENT_CODE') {
-          res.status(409).json({ error: 'This agent code is already registered to another account.' });
+          res.status(409).json({ error: 'This agent code is already registered to another account.', code: 'AGENT_CODE_EXISTS' });
           return;
         }
         if (msg === 'DUPLICATE_EMAIL') {
-          res.status(409).json({ error: 'This email address is already registered.' });
+          res.status(409).json({ error: 'This email address is already registered.', code: 'EMAIL_EXISTS' });
           return;
         }
-        res.status(500).json({ error: 'Unable to complete agent registration.' });
+        const classified = classifyFirebaseError(err);
+        if (classified) {
+          res.status(classified.status).json({ error: classified.message, code: classified.code });
+          return;
+        }
+        res.status(500).json({
+          error: 'Unable to complete agent registration due to an unexpected server error.',
+          code: 'AGENT_REGISTRATION_FAILED',
+        });
       }
     })
   );
@@ -1731,15 +1868,29 @@ export function registerApiRoutes(app: Express): void {
   });
 
   // Safe error handler for /api/* routes
-  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof FirebaseConfigurationError) {
-      res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+      res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_JSON' });
+      return;
+    }
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: unknown }).type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload is too large.', code: 'PAYLOAD_TOO_LARGE' });
       return;
     }
     if (err instanceof TemplateConfigError) {
       res.status(503).json({ error: err.message, code: 'TEMPLATE_CONFIGURATION_ERROR' });
       return;
     }
-    res.status(500).json({ error: 'Internal server error.' });
+    const classified = classifyFirebaseError(err);
+    if (classified) {
+      logServerError('API_FIREBASE_ERROR', err, { method: req.method, path: req.path, code: classified.code });
+      res.status(classified.status).json({ error: classified.message, code: classified.code });
+      return;
+    }
+    logServerError('API_UNHANDLED_ERROR', err, { method: req.method, path: req.path });
+    res.status(500).json({
+      error: 'An unexpected server error occurred. Please try again.',
+      code: 'INTERNAL_SERVER_ERROR',
+    });
   });
 }

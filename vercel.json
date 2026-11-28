@@ -5,7 +5,8 @@
   "functions": {
     "api/**/*.ts": {
       "maxDuration": 30,
-      "includeFiles": "{firebase-applet-config.json,public/assets/aistudio/**}"
+      "includeFiles": "{firebase-applet-config.json,public/assets/aistudio/**}",
+      "excludeFiles": "node_modules/better-sqlite3/**"
     }
   },
   "rewrites": [
