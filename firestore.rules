@@ -60,10 +60,11 @@ service cloud.firestore {
 
     function isValidAgent(data) {
       return data.keys().hasAll(['uid', 'fullName', 'agentCode', 'email', 'mobile', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'fullName', 'agentCode', 'email', 'mobile', 'status', 'reviewedBy', 'rejectionReason', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'agentCode', 'agentCodeNormalized', 'email', 'mobile', 'status', 'reviewedBy', 'rejectionReason', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.agentCode is string && data.agentCode.size() >= 3 && data.agentCode.size() <= 40 && data.agentCode.matches('^[A-Z0-9/\\-]+$')
+        && (!('agentCodeNormalized' in data) || (data.agentCodeNormalized is string && data.agentCodeNormalized.size() >= 3 && data.agentCodeNormalized.size() <= 40 && data.agentCodeNormalized.matches('^[A-Z0-9/\\-]+$')))
         && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
         && data.mobile is string && data.mobile.size() >= 7 && data.mobile.size() <= 20
         && data.status in ['pending_approval', 'active', 'rejected', 'suspended']
@@ -235,6 +236,15 @@ service cloud.firestore {
           )
         );
       allow delete: if false;
+    }
+
+    // Server-managed agent uniqueness locks (never readable or writable by clients)
+    match /agent_code_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    match /agent_email_locks/{lockId} {
+      allow read, write: if false;
     }
 
     // Signature Requests (strict agent data isolation)

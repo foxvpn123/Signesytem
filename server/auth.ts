@@ -44,19 +44,19 @@ export async function verifyCallerToken(
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
     return {
       uid: String(parsed.uid),
-      email: String(parsed.email).toLowerCase(),
+      email: parsed.email ? String(parsed.email).toLowerCase() : '',
       emailVerified: Boolean(parsed.emailVerified),
       name: parsed.name ? String(parsed.name) : undefined,
     };
   }
 
   const decoded = await getAdminAuthForTokenVerification().verifyIdToken(token);
-  if (!decoded.uid || !decoded.email) {
+  if (!decoded.uid) {
     throw new Error('Invalid authentication token payload.');
   }
   return {
     uid: decoded.uid,
-    email: decoded.email.toLowerCase(),
+    email: typeof decoded.email === 'string' ? decoded.email.toLowerCase() : '',
     emailVerified: Boolean(decoded.email_verified),
     name: typeof decoded.name === 'string' ? decoded.name : undefined,
   };
@@ -107,12 +107,8 @@ export function requireActiveAgent(req: AuthenticatedRequest, res: Response, nex
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  if (req.actor.role === 'admin') {
+  if (req.actor.role === 'admin' && req.actor.emailVerified) {
     next();
-    return;
-  }
-  if (!req.actor.emailVerified) {
-    res.status(403).json({ error: 'Please verify your email address before continuing.' });
     return;
   }
   if (req.actor.agentStatus !== 'active') {
@@ -140,10 +136,22 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
 // Sliding window rate limiter with bounded bucket cleanup
 const rateBuckets = new Map<string, number[]>();
 
-export function createRateLimiter(options: { windowMs: number; maxRequests: number; keyPrefix: string }) {
+export function resetRateLimiterForTesting(): void {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
+    rateBuckets.clear();
+  }
+}
+
+export function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+  keySuffix?: (req: Request) => string | null | undefined;
+}) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const key = `${options.keyPrefix}:${ip}`;
+    const suffix = options.keySuffix ? options.keySuffix(req) : null;
+    const key = suffix ? `${options.keyPrefix}:${ip}:${suffix}` : `${options.keyPrefix}:${ip}`;
     const now = Date.now();
     const windowStart = now - options.windowMs;
     const timestamps = (rateBuckets.get(key) || []).filter((t) => t > windowStart);

@@ -2,7 +2,7 @@ import {
   hasExplicitServiceAccountEnv,
   isProductionEnvironment,
 } from './firebaseAdmin.ts';
-import type { PdfTemplateRecord, SignatureBoxConfig, SystemSettingsRecord } from './db.ts';
+import type { PdfTemplateRecord, SignatureBoxConfig, SystemSettingsRecord } from './shared.ts';
 
 export interface ActorIdentityInput {
   uid: string;
@@ -19,6 +19,15 @@ export interface VerifiedActorRecord {
   agentStatus: 'pending_approval' | 'active' | 'rejected' | 'suspended' | null;
   agentCode: string | null;
   fullName: string;
+}
+
+export interface AgentAuthRecord {
+  uid: string;
+  email: string;
+  agentCode: string;
+  fullName: string;
+  status: 'pending_approval' | 'active' | 'rejected' | 'suspended';
+  role: 'admin' | 'agent';
 }
 
 export interface SignFlowHealthStatus {
@@ -44,6 +53,10 @@ export interface SignFlowStore {
   init(): Promise<void>;
   healthCheck(): Promise<SignFlowHealthStatus>;
   resolveActor(verified: ActorIdentityInput, bootstrapAdminEmail: string): Promise<VerifiedActorRecord>;
+  lookupAgentByCode(normalizedCode: string): Promise<AgentAuthRecord | null>;
+  findAgentConflict(normalizedCode: string, email: string): Promise<'CODE_EXISTS' | 'EMAIL_EXISTS' | null>;
+  setLocalPasswordHash?(uid: string, password: string): Promise<void>;
+  verifyLocalPassword?(uid: string, password: string): Promise<boolean>;
   getSettings(): Promise<SystemSettingsRecord>;
   updateSettings(params: {
     productionSigningEnabled: boolean;

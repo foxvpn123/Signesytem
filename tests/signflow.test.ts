@@ -7,6 +7,7 @@ import { PDFDocument } from 'pdf-lib';
 import { PNG } from 'pngjs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../server.ts';
+import { resetRateLimiterForTesting } from '../server/auth.ts';
 import { getDb, resetDbForTesting } from '../server/db.ts';
 import { createSyntheticSampleSignaturePng } from '../server/pdf.ts';
 
@@ -610,5 +611,109 @@ describe('Janashakthi SignFlow — End-to-End Security, Workflow & PDF Preservat
       process.env.SIGNFLOW_DB_PATH = prevDbPath;
       fs.rmSync(legacyDir, { recursive: true, force: true });
     }
+  });
+
+  it('10. Agent Code + Password registration, login, admin isolation, forgot-password, and rate limiting', async () => {
+    resetRateLimiterForTesting();
+
+    // Register pending agent via public endpoint
+    const regRes = await fetch(`${baseUrl}/api/auth/agent-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Kasun Bandara',
+        agentCode: ' agl / l / 7788 ',
+        email: 'kasun.bandara@janashakthi.test',
+        mobile: '+94775556677',
+        password: 'KasunPassword99!',
+        confirmPassword: 'KasunPassword99!',
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const regData = await regRes.json();
+    expect(regData.agentCode).toBe('AGL/L/7788');
+    expect(regData.status).toBe('pending_approval');
+
+    // Duplicate email rejected
+    const dupEmailRes = await fetch(`${baseUrl}/api/auth/agent-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Another Name',
+        agentCode: 'AGL/L/7789',
+        email: 'kasun.bandara@janashakthi.test',
+        mobile: '+94775550000',
+        password: 'KasunPassword99!',
+        confirmPassword: 'KasunPassword99!',
+      }),
+    });
+    expect(dupEmailRes.status).toBe(409);
+
+    // Pending account denied login
+    const pendingLogin = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/7788', password: 'KasunPassword99!' }),
+    });
+    expect(pendingLogin.status).toBe(403);
+    expect((await pendingLogin.json()).code).toBe('AGENT_PENDING_APPROVAL');
+
+    // Approve agent
+    const agentRow = getDb()
+      .prepare('SELECT uid FROM agents WHERE agent_code_normalized = ?')
+      .get('AGL/L/7788') as { uid: string };
+    const approveRes = await fetch(`${baseUrl}/api/admin/agents/${agentRow.uid}/status`, {
+      method: 'POST',
+      headers: { Authorization: adminToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'active' }),
+    });
+    expect(approveRes.status).toBe(200);
+
+    // Successful agent code login -> accesses agent dashboard, blocked from admin dashboard
+    const loginRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'agl/l/7788', password: 'KasunPassword99!' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginData = await loginRes.json();
+    expect(loginData.customToken).toBeTruthy();
+
+    const dashRes = await fetch(`${baseUrl}/api/agent/dashboard`, {
+      headers: { Authorization: `Bearer ${loginData.customToken}` },
+    });
+    expect(dashRes.status).toBe(200);
+
+    const adminBlockRes = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${loginData.customToken}` },
+    });
+    expect(adminBlockRes.status).toBe(403);
+
+    // Forgot password returns generic 200 without revealing email
+    const forgotRes = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/7788' }),
+    });
+    expect(forgotRes.status).toBe(200);
+    const forgotText = await forgotRes.text();
+    expect(forgotText).not.toContain('kasun.bandara');
+
+    // Repeated wrong-password attempts trigger 429 rate limiting
+    let saw429 = false;
+    for (let i = 0; i < 12; i++) {
+      const attempt = await fetch(`${baseUrl}/api/auth/agent-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentCode: 'AGL/L/7788', password: 'WrongPassword!' }),
+      });
+      if (attempt.status === 429) {
+        saw429 = true;
+        break;
+      }
+      expect(attempt.status).toBe(401);
+    }
+    expect(saw429).toBe(true);
+    resetRateLimiterForTesting();
   });
 });

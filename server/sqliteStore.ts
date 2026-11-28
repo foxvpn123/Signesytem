@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
   getDb,
+  normalizeAgentCode,
   recordAuditEvent as recordSqliteAudit,
   type PdfTemplateRecord,
   type SignatureBoxConfig,
@@ -9,6 +11,7 @@ import {
 import { loadVerifiedTemplateBytes, resolvePrivateFilePath } from './pdf.ts';
 import type {
   ActorIdentityInput,
+  AgentAuthRecord,
   RequestDetailPayload,
   SignFlowHealthStatus,
   SignFlowStore,
@@ -64,13 +67,15 @@ export class SqliteSignFlowStore implements SignFlowStore {
       | { uid: string; full_name: string; agent_code: string; status: VerifiedActorRecord['agentStatus'] }
       | undefined;
 
+    const resolvedEmail = (verified.email || userRow?.email || '').toLowerCase();
+
     if (isBootstrappedAdmin) {
       const now = new Date().toISOString();
       if (!userRow) {
         db.prepare(
           `INSERT INTO users (uid, email, full_name, role, status, email_verified, created_at, updated_at)
            VALUES (?, ?, ?, 'admin', 'active', 1, ?, ?)`
-        ).run(verified.uid, verified.email, verified.name || 'System Administrator', now, now);
+        ).run(verified.uid, resolvedEmail, verified.name || 'System Administrator', now, now);
       } else if (userRow.role !== 'admin' || userRow.status !== 'active') {
         db.prepare(
           `UPDATE users SET role = 'admin', status = 'active', email_verified = 1, updated_at = ? WHERE uid = ?`
@@ -78,7 +83,7 @@ export class SqliteSignFlowStore implements SignFlowStore {
       }
       return {
         uid: verified.uid,
-        email: verified.email,
+        email: resolvedEmail,
         emailVerified: true,
         role: 'admin',
         agentStatus: 'active',
@@ -90,7 +95,7 @@ export class SqliteSignFlowStore implements SignFlowStore {
     if (userRow?.role === 'admin' && userRow.status === 'active' && verified.emailVerified) {
       return {
         uid: verified.uid,
-        email: verified.email,
+        email: resolvedEmail,
         emailVerified: true,
         role: 'admin',
         agentStatus: 'active',
@@ -101,13 +106,108 @@ export class SqliteSignFlowStore implements SignFlowStore {
 
     return {
       uid: verified.uid,
-      email: verified.email,
+      email: resolvedEmail,
       emailVerified: verified.emailVerified,
       role: 'agent',
       agentStatus: agentRow?.status ?? userRow?.status ?? null,
       agentCode: agentRow?.agent_code ?? null,
-      fullName: agentRow?.full_name || userRow?.full_name || verified.name || verified.email,
+      fullName: agentRow?.full_name || userRow?.full_name || verified.name || resolvedEmail,
     };
+  }
+
+  async lookupAgentByCode(normalizedCode: string): Promise<AgentAuthRecord | null> {
+    const db = getDb();
+    let row = db
+      .prepare(
+        `SELECT a.uid, a.email, a.agent_code, a.full_name, a.status, COALESCE(u.role, 'agent') as role
+         FROM agents a
+         LEFT JOIN users u ON u.uid = a.uid
+         WHERE a.agent_code_normalized = ?
+         LIMIT 1`
+      )
+      .get(normalizedCode) as
+      | {
+          uid: string;
+          email: string;
+          agent_code: string;
+          full_name: string;
+          status: AgentAuthRecord['status'];
+          role: 'admin' | 'agent';
+        }
+      | undefined;
+
+    if (!row) {
+      const allRows = db
+        .prepare(
+          `SELECT a.uid, a.email, a.agent_code, a.full_name, a.status, COALESCE(u.role, 'agent') as role
+           FROM agents a
+           LEFT JOIN users u ON u.uid = a.uid`
+        )
+        .all() as Array<{
+        uid: string;
+        email: string;
+        agent_code: string;
+        full_name: string;
+        status: AgentAuthRecord['status'];
+        role: 'admin' | 'agent';
+      }>;
+      row = allRows.find((r) => normalizeAgentCode(r.agent_code) === normalizedCode);
+      if (row) {
+        db.prepare(`UPDATE agents SET agent_code_normalized = ? WHERE uid = ?`).run(normalizedCode, row.uid);
+      }
+    }
+
+    if (!row) return null;
+    return {
+      uid: row.uid,
+      email: row.email.toLowerCase(),
+      agentCode: row.agent_code,
+      fullName: row.full_name,
+      status: row.status,
+      role: row.role,
+    };
+  }
+
+  async findAgentConflict(normalizedCode: string, email: string): Promise<'CODE_EXISTS' | 'EMAIL_EXISTS' | null> {
+    const db = getDb();
+    const normalizedEmail = email.trim().toLowerCase();
+    const dupCode = db
+      .prepare('SELECT uid FROM agents WHERE agent_code_normalized = ? LIMIT 1')
+      .get(normalizedCode);
+    if (dupCode) return 'CODE_EXISTS';
+
+    const dupEmail = db
+      .prepare('SELECT uid FROM agents WHERE LOWER(email) = ? LIMIT 1')
+      .get(normalizedEmail);
+    if (dupEmail) return 'EMAIL_EXISTS';
+
+    const legacy = await this.lookupAgentByCode(normalizedCode);
+    if (legacy) return 'CODE_EXISTS';
+
+    return null;
+  }
+
+  async setLocalPasswordHash(uid: string, password: string): Promise<void> {
+    const db = getDb();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+    const hash = `${salt}:${derived}`;
+    db.prepare('UPDATE users SET password_hash = ? WHERE uid = ?').run(hash, uid);
+  }
+
+  async verifyLocalPassword(uid: string, password: string): Promise<boolean> {
+    const db = getDb();
+    const row = db.prepare('SELECT password_hash FROM users WHERE uid = ?').get(uid) as
+      | { password_hash: string | null }
+      | undefined;
+    if (!row?.password_hash) return false;
+    const parts = row.password_hash.split(':');
+    if (parts.length !== 2) return false;
+    const [salt, storedHex] = parts;
+    const derived = crypto.scryptSync(password, salt, 64);
+    const storedBuf = Buffer.from(storedHex, 'hex');
+    if (derived.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, storedBuf);
   }
 
   async getSettings(): Promise<SystemSettingsRecord> {

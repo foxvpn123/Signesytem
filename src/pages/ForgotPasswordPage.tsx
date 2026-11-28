@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCircle2, Mail, PenTool } from 'lucide-react';
+import { BadgeCheck, CheckCircle2, PenTool } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
 export function ForgotPasswordPage() {
-  const { requestPasswordReset } = useAuth();
-  const [email, setEmail] = useState('');
-  const [sent, setSent] = useState(false);
+  const { requestAgentPasswordReset } = useAuth();
+  const [agentCode, setAgentCode] = useState('');
+  const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -15,10 +15,10 @@ export function ForgotPasswordPage() {
     setError(null);
     setSubmitting(true);
     try {
-      await requestPasswordReset(email);
-      setSent(true);
+      const msg = await requestAgentPasswordReset(agentCode);
+      setConfirmationMessage(msg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send password reset email.');
+      setError(err instanceof Error ? err.message : 'Unable to process password reset request.');
     } finally {
       setSubmitting(false);
     }
@@ -30,25 +30,25 @@ export function ForgotPasswordPage() {
         <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-[#7A1228] text-white mx-auto">
           <PenTool className="w-6 h-6" />
         </div>
-        <h1 className="text-2xl font-bold tracking-tight text-neutral-900">Reset Password</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-neutral-900">Reset Agent Password</h1>
         <p className="text-sm text-neutral-600">
-          Enter your registered agent email address to receive a password reset link.
+          Enter your company Agent Code to trigger a password reset email to your registered address.
         </p>
       </div>
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-white border border-neutral-200 rounded-xl p-6 sm:p-8 space-y-5">
-          {sent ? (
+          {confirmationMessage ? (
             <div className="space-y-4 text-center">
               <CheckCircle2 className="w-10 h-10 text-emerald-700 mx-auto" />
-              <p className="text-sm text-neutral-700">
-                If an account exists for <span className="font-semibold">{email}</span>, a password reset link has been sent.
+              <p className="text-sm text-neutral-700 leading-relaxed">
+                {confirmationMessage}
               </p>
               <Link
                 to="/login"
                 className="inline-block w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#7A1228] hover:bg-[#610D1F] rounded-lg transition-colors"
               >
-                Return to Sign In
+                Return to Agent Login
               </Link>
             </div>
           ) : (
@@ -59,19 +59,20 @@ export function ForgotPasswordPage() {
                 </div>
               )}
               <div>
-                <label htmlFor="reset-email" className="block text-sm font-medium text-neutral-700 mb-1.5">
-                  Email Address
+                <label htmlFor="reset-agent-code" className="block text-sm font-medium text-neutral-700 mb-1.5">
+                  Agent Code
                 </label>
                 <div className="relative">
-                  <Mail className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <BadgeCheck className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
-                    id="reset-email"
-                    type="email"
+                    id="reset-agent-code"
+                    type="text"
                     required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="agent@janashakthi.com"
-                    className="w-full pl-9 pr-3.5 py-2.5 text-sm border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#7A1228]/20 focus:border-[#7A1228]"
+                    autoCapitalize="characters"
+                    value={agentCode}
+                    onChange={(e) => setAgentCode(e.target.value)}
+                    placeholder="AGL/L/12345"
+                    className="w-full pl-9 pr-3.5 py-2.5 text-sm font-mono uppercase border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#7A1228]/20 focus:border-[#7A1228]"
                   />
                 </div>
               </div>
@@ -80,11 +81,11 @@ export function ForgotPasswordPage() {
                 disabled={submitting}
                 className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#7A1228] hover:bg-[#610D1F] rounded-lg transition-colors disabled:opacity-60"
               >
-                {submitting ? 'Sending...' : 'Send Reset Link'}
+                {submitting ? 'Submitting...' : 'Send Reset Link'}
               </button>
               <div className="text-center pt-2">
                 <Link to="/login" className="text-sm font-medium text-[#7A1228] hover:underline">
-                  Back to Sign In
+                  Back to Agent Login
                 </Link>
               </div>
             </form>

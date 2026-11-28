@@ -77,8 +77,9 @@ export function AppShell({
   };
 
   const handleLogout = async () => {
+    const targetLogin = actor?.role === 'admin' || isAdminRoute ? '/admin/login' : '/login';
     await logout();
-    navigate('/login');
+    navigate(targetLogin);
   };
 
   const SidebarContent = () => (

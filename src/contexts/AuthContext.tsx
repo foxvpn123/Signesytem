@@ -1,19 +1,15 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
-  createUserWithEmailAndPassword,
-  deleteUser,
   onAuthStateChanged,
   reload,
-  sendEmailVerification,
   sendPasswordResetEmail,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
-  signInWithPopup,
   signOut,
-  updateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
 import { apiRequest } from '../lib/api';
-import { auth, googleProvider } from '../lib/firebase';
+import { auth } from '../lib/firebase';
 
 export interface ActorProfile {
   uid: string;
@@ -36,6 +32,22 @@ interface AuthMeResponse {
   } | null;
 }
 
+interface RegisterAgentPayload {
+  fullName: string;
+  agentCode: string;
+  email: string;
+  mobile: string;
+  password: string;
+  confirmPassword: string;
+}
+
+interface RegisterAgentResponse {
+  ok: boolean;
+  status: string;
+  agentCode: string;
+  message: string;
+}
+
 interface AuthContextValue {
   firebaseUser: FirebaseUser | null;
   actor: ActorProfile | null;
@@ -44,24 +56,12 @@ interface AuthContextValue {
   activeTemplate: AuthMeResponse['activeTemplate'];
   loading: boolean;
   profileError: string | null;
-  emailProviderDisabledNotice: boolean;
   refreshProfile: () => Promise<void>;
-  loginWithEmail: (email: string, password: string) => Promise<void>;
-  loginWithGoogle: () => Promise<void>;
-  registerAgentWithEmail: (params: {
-    fullName: string;
-    agentCode: string;
-    email: string;
-    mobile: string;
-    password: string;
-  }) => Promise<void>;
-  completeGoogleAgentRegistration: (params: {
-    fullName: string;
-    agentCode: string;
-    mobile: string;
-  }) => Promise<void>;
-  resendVerificationEmail: () => Promise<void>;
-  requestPasswordReset: (email: string) => Promise<void>;
+  loginWithAgentCode: (agentCode: string, password: string) => Promise<ActorProfile | null>;
+  loginAdminWithEmail: (email: string, password: string) => Promise<ActorProfile | null>;
+  registerAgentAccount: (params: RegisterAgentPayload) => Promise<RegisterAgentResponse>;
+  requestAgentPasswordReset: (agentCode: string) => Promise<string>;
+  requestAdminPasswordReset: (email: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -81,41 +81,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [activeTemplate, setActiveTemplate] = useState<AuthMeResponse['activeTemplate']>(null);
   const [loading, setLoading] = useState(true);
   const [profileError, setProfileError] = useState<string | null>(null);
-  const [emailProviderDisabledNotice, setEmailProviderDisabledNotice] = useState(false);
-  const isRegisteringRef = useRef(false);
 
-  const fetchActorProfile = useCallback(async (user: FirebaseUser | null, throwOnError = false) => {
-    if (!user) {
-      setActor(null);
-      setProfileError(null);
-      setLoading(false);
-      return;
-    }
-    try {
-      const data = await apiRequest<AuthMeResponse>('/api/auth/me');
-      setActor(data.actor);
-      setProfileError(null);
-      setProductionSigningEnabled(data.productionSigningEnabled);
-      setTokenExpiryHours(data.tokenExpiryHours);
-      setActiveTemplate(data.activeTemplate);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to reach SignFlow backend service.';
-      console.error('Failed to resolve actor profile:', err);
-      setActor(null);
-      setProfileError(message);
-      if (throwOnError) {
-        throw new Error(message);
+  const fetchActorProfile = useCallback(
+    async (user: FirebaseUser | null, throwOnError = false): Promise<ActorProfile | null> => {
+      if (!user) {
+        setActor(null);
+        setProfileError(null);
+        setLoading(false);
+        return null;
       }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      try {
+        const token = await user.getIdToken();
+        const data = await apiRequest<AuthMeResponse>('/api/auth/me', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        setActor(data.actor);
+        setProfileError(null);
+        setProductionSigningEnabled(data.productionSigningEnabled);
+        setTokenExpiryHours(data.tokenExpiryHours);
+        setActiveTemplate(data.activeTemplate);
+        return data.actor;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to reach SignFlow backend service.';
+        console.error('Failed to resolve actor profile:', err);
+        setActor(null);
+        setProfileError(message);
+        if (throwOnError) {
+          throw new Error(message);
+        }
+        return null;
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
-      if (isRegisteringRef.current) {
-        return;
-      }
       setFirebaseUser(user);
       if (user) {
         setLoading(true);
@@ -135,123 +138,90 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await fetchActorProfile(auth.currentUser);
   }, [fetchActorProfile]);
 
-  const handleAuthError = (err: unknown): never => {
+  const mapAdminAuthError = (err: unknown): never => {
     if (err && typeof err === 'object' && 'code' in err) {
       const code = String((err as { code: unknown }).code);
-      if (code === 'auth/operation-not-allowed') {
-        setEmailProviderDisabledNotice(true);
-        throw new Error(
-          'Email/Password sign-in is not yet enabled in the Firebase Console for this project. Enable Email/Password under Authentication > Sign-in method, or use Google Sign-In below.'
-        );
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-email'
+      ) {
+        throw new Error('Invalid administrator email or password.');
       }
-      if (code === 'auth/email-already-in-use') {
-        throw new Error('An account with this email address already exists.');
+      if (code === 'auth/too-many-requests') {
+        throw new Error('Too many failed sign-in attempts. Please wait and try again.');
       }
-      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        throw new Error('Invalid email address or password.');
-      }
-      if (code === 'auth/weak-password') {
-        throw new Error('Password must be at least 6 characters.');
+      if (code === 'auth/user-disabled') {
+        throw new Error('This administrator account has been disabled.');
       }
     }
-    throw err instanceof Error ? err : new Error('Authentication failed.');
+    throw err instanceof Error ? err : new Error('Administrator sign-in failed.');
   };
 
-  const loginWithEmail = async (email: string, password: string) => {
+  const loginWithAgentCode = async (agentCode: string, password: string): Promise<ActorProfile | null> => {
+    const data = await apiRequest<{ customToken: string }>('/api/auth/agent-login', {
+      method: 'POST',
+      requireAuth: false,
+      body: JSON.stringify({ agentCode, password }),
+    });
+
+    const cred = await signInWithCustomToken(auth, data.customToken);
+    setFirebaseUser(cred.user);
+    return fetchActorProfile(cred.user, true);
+  };
+
+  const loginAdminWithEmail = async (email: string, password: string): Promise<ActorProfile | null> => {
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      await fetchActorProfile(cred.user, true);
-    } catch (err) {
-      handleAuthError(err);
-    }
-  };
-
-  const loginWithGoogle = async () => {
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      await fetchActorProfile(cred.user, true);
-    } catch (err) {
-      handleAuthError(err);
-    }
-  };
-
-  const registerAgentWithEmail = async (params: {
-    fullName: string;
-    agentCode: string;
-    email: string;
-    mobile: string;
-    password: string;
-  }) => {
-    let createdUser: FirebaseUser | null = null;
-    isRegisteringRef.current = true;
-    try {
-      const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
-      createdUser = cred.user;
-
-      await updateProfile(createdUser, { displayName: params.fullName.trim() });
-      const idToken = await createdUser.getIdToken(true);
-
-      await apiRequest<{ status: string; agentCode: string }>('/api/auth/register-agent', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${idToken}` },
-        body: JSON.stringify({
-          fullName: params.fullName,
-          agentCode: params.agentCode,
-          mobile: params.mobile,
-        }),
-      });
-
-      await sendEmailVerification(createdUser).catch((verifyErr) => {
-        console.warn('Verification email dispatch warning:', verifyErr);
-      });
-
-      setFirebaseUser(createdUser);
-      await fetchActorProfile(createdUser);
-    } catch (err) {
-      // Prevent orphaned Firebase Auth accounts when backend registration fails
-      if (createdUser) {
-        try {
-          await deleteUser(createdUser);
-        } catch {
-          await signOut(auth).catch(() => {});
-        }
+      const resolved = await fetchActorProfile(cred.user, true);
+      if (!resolved || resolved.role !== 'admin') {
+        await signOut(auth).catch(() => {});
         setFirebaseUser(null);
         setActor(null);
+        throw new Error('Access denied. This portal is restricted to authorized administrators.');
       }
-      handleAuthError(err);
-    } finally {
-      isRegisteringRef.current = false;
+      if (!resolved.emailVerified) {
+        await signOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setActor(null);
+        throw new Error('Administrator email address must be verified before signing in.');
+      }
+      setFirebaseUser(cred.user);
+      return resolved;
+    } catch (err) {
+      return mapAdminAuthError(err);
     }
   };
 
-  const completeGoogleAgentRegistration = async (params: {
-    fullName: string;
-    agentCode: string;
-    mobile: string;
-  }) => {
-    if (!auth.currentUser) throw new Error('Sign in with Google first.');
-    await apiRequest<{ status: string; agentCode: string }>('/api/auth/register-agent', {
+  const registerAgentAccount = async (params: RegisterAgentPayload): Promise<RegisterAgentResponse> => {
+    return apiRequest<RegisterAgentResponse>('/api/auth/agent-register', {
       method: 'POST',
+      requireAuth: false,
       body: JSON.stringify(params),
     });
-    await fetchActorProfile(auth.currentUser);
   };
 
-  const resendVerificationEmail = async () => {
-    if (!auth.currentUser) throw new Error('Not signed in.');
-    await sendEmailVerification(auth.currentUser);
+  const requestAgentPasswordReset = async (agentCode: string): Promise<string> => {
+    const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      requireAuth: false,
+      body: JSON.stringify({ agentCode }),
+    });
+    return res.message;
   };
 
-  const requestPasswordReset = async (email: string) => {
+  const requestAdminPasswordReset = async (email: string): Promise<void> => {
     try {
       await sendPasswordResetEmail(auth, email.trim());
-    } catch (err) {
-      handleAuthError(err);
+    } catch {
+      // Do not reveal whether an email exists
     }
   };
 
   const logout = async () => {
     await signOut(auth);
+    setFirebaseUser(null);
     setActor(null);
     setProfileError(null);
   };
@@ -266,14 +236,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         activeTemplate,
         loading,
         profileError,
-        emailProviderDisabledNotice,
         refreshProfile,
-        loginWithEmail,
-        loginWithGoogle,
-        registerAgentWithEmail,
-        completeGoogleAgentRegistration,
-        resendVerificationEmail,
-        requestPasswordReset,
+        loginWithAgentCode,
+        loginAdminWithEmail,
+        registerAgentAccount,
+        requestAgentPasswordReset,
+        requestAdminPasswordReset,
         logout,
       }}
     >

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { cert, getApp, getApps, initializeApp, type App, type ServiceAccount } from 'firebase-admin/app';
+import { cert, getApps, initializeApp, type App, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { getStorage, type Storage } from 'firebase-admin/storage';
@@ -9,6 +9,7 @@ export interface FirebaseRuntimeConfig {
   projectId: string | null;
   firestoreDatabaseId: string | null;
   storageBucket: string | null;
+  webApiKey: string | null;
 }
 
 export class FirebaseConfigurationError extends Error {
@@ -20,20 +21,35 @@ export class FirebaseConfigurationError extends Error {
 
 let cachedConfig: FirebaseRuntimeConfig | null = null;
 
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function loadFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
   if (cachedConfig) return cachedConfig;
 
   let fileProjectId: string | null = null;
   let fileDatabaseId: string | null = null;
   let fileStorageBucket: string | null = null;
+  let fileApiKey: string | null = null;
 
   const candidatePaths = [
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve('/var/task/firebase-applet-config.json'),
   ];
   try {
     if (typeof import.meta?.url === 'string' && import.meta.url) {
+      const baseDir = path.dirname(new URL(import.meta.url).pathname);
       candidatePaths.push(
-        path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'firebase-applet-config.json')
+        path.resolve(baseDir, '..', 'firebase-applet-config.json'),
+        path.resolve(baseDir, '..', '..', 'firebase-applet-config.json')
       );
     }
   } catch {
@@ -57,6 +73,9 @@ export function loadFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
         if (typeof parsed.storageBucket === 'string' && parsed.storageBucket.trim().length > 0) {
           fileStorageBucket = parsed.storageBucket.trim();
         }
+        if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim().length > 0) {
+          fileApiKey = parsed.apiKey.trim();
+        }
         break;
       } catch {
         // Ignore unreadable config candidate
@@ -68,6 +87,7 @@ export function loadFirebaseRuntimeConfig(): FirebaseRuntimeConfig {
     projectId: process.env.FIREBASE_PROJECT_ID?.trim() || fileProjectId,
     firestoreDatabaseId: process.env.FIREBASE_DATABASE_ID?.trim() || fileDatabaseId,
     storageBucket: process.env.FIREBASE_STORAGE_BUCKET?.trim() || fileStorageBucket,
+    webApiKey: process.env.FIREBASE_WEB_API_KEY?.trim() || fileApiKey,
   };
   return cachedConfig;
 }
@@ -76,9 +96,10 @@ function parseServiceAccountFromEnv(): (ServiceAccount & { project_id?: string }
   const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   if (rawJson) {
     try {
-      const jsonText = rawJson.startsWith('{')
-        ? rawJson
-        : Buffer.from(rawJson, 'base64').toString('utf8');
+      const cleaned = stripWrappingQuotes(rawJson);
+      const jsonText = cleaned.startsWith('{')
+        ? cleaned
+        : Buffer.from(cleaned, 'base64').toString('utf8');
       const parsed = JSON.parse(jsonText) as Record<string, unknown>;
       const clientEmail =
         typeof parsed.client_email === 'string'
@@ -121,8 +142,8 @@ function parseServiceAccountFromEnv(): (ServiceAccount & { project_id?: string }
   if (clientEmail && privateKey) {
     return {
       projectId: process.env.FIREBASE_PROJECT_ID?.trim() || undefined,
-      clientEmail,
-      privateKey: privateKey.replace(/\\n/g, '\n'),
+      clientEmail: stripWrappingQuotes(clientEmail),
+      privateKey: stripWrappingQuotes(privateKey).replace(/\\n/g, '\n'),
     };
   }
 
@@ -213,6 +234,155 @@ export function getAdminAuthForTokenVerification(): Auth {
   return getAuth(cachedVerifyApp);
 }
 
+export function getAdminAuthForUserManagement(): Auth {
+  return getAuth(getFirebaseAdminApp());
+}
+
+export function getFirebaseWebApiKey(): string {
+  const cfg = loadFirebaseRuntimeConfig();
+  if (!cfg.webApiKey) {
+    throw new FirebaseConfigurationError(
+      'Firebase Web API key is missing (set FIREBASE_WEB_API_KEY or include apiKey in firebase-applet-config.json).'
+    );
+  }
+  return cfg.webApiKey;
+}
+
+export interface FirebasePasswordVerificationResult {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+export interface FirebaseAuthGateway {
+  verifyPassword(email: string, password: string): Promise<FirebasePasswordVerificationResult>;
+  sendPasswordReset(email: string): Promise<void>;
+  createUser(params: { email: string; password: string; displayName: string }): Promise<{ uid: string }>;
+  deleteUser(uid: string): Promise<void>;
+  createCustomToken(uid: string, claims?: Record<string, unknown>): Promise<string>;
+}
+
+let testAuthGatewayOverride: FirebaseAuthGateway | null = null;
+
+export function setFirebaseAuthGatewayForTesting(gateway: FirebaseAuthGateway | null): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
+    throw new Error('setFirebaseAuthGatewayForTesting can only be used in test mode.');
+  }
+  testAuthGatewayOverride = gateway;
+}
+
+export class FirebaseAuthError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'FirebaseAuthError';
+    this.code = code;
+  }
+}
+
+export async function verifyPasswordWithFirebaseAuth(
+  email: string,
+  password: string
+): Promise<FirebasePasswordVerificationResult> {
+  if (testAuthGatewayOverride) {
+    return testAuthGatewayOverride.verifyPassword(email, password);
+  }
+
+  const apiKey = getFirebaseWebApiKey();
+  const response = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email,
+        password,
+        returnSecureToken: true,
+      }),
+    }
+  );
+
+  const payload = (await response.json().catch(() => ({}))) as {
+    localId?: string;
+    email?: string;
+    emailVerified?: boolean;
+    error?: { message?: string };
+  };
+
+  if (!response.ok || !payload.localId) {
+    const rawCode = String(payload.error?.message || 'INVALID_LOGIN_CREDENTIALS').split(':')[0].trim();
+    throw new FirebaseAuthError(rawCode, 'Firebase password verification failed.');
+  }
+
+  return {
+    uid: payload.localId,
+    email: String(payload.email || email).toLowerCase(),
+    emailVerified: Boolean(payload.emailVerified),
+  };
+}
+
+export async function sendPasswordResetWithFirebaseAuth(email: string): Promise<void> {
+  if (testAuthGatewayOverride) {
+    return testAuthGatewayOverride.sendPasswordReset(email);
+  }
+
+  const apiKey = getFirebaseWebApiKey();
+  const response = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requestType: 'PASSWORD_RESET',
+        email,
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: { message?: string } };
+    const rawCode = String(payload.error?.message || 'PASSWORD_RESET_FAILED').split(':')[0].trim();
+    throw new FirebaseAuthError(rawCode, 'Unable to trigger Firebase password reset.');
+  }
+}
+
+export async function createFirebaseAuthUser(params: {
+  email: string;
+  password: string;
+  displayName: string;
+}): Promise<{ uid: string }> {
+  if (testAuthGatewayOverride) {
+    return testAuthGatewayOverride.createUser(params);
+  }
+  const auth = getAdminAuthForUserManagement();
+  const created = await auth.createUser({
+    email: params.email,
+    password: params.password,
+    displayName: params.displayName,
+    emailVerified: false,
+  });
+  return { uid: created.uid };
+}
+
+export async function deleteFirebaseAuthUser(uid: string): Promise<void> {
+  if (testAuthGatewayOverride) {
+    return testAuthGatewayOverride.deleteUser(uid);
+  }
+  const auth = getAdminAuthForUserManagement();
+  await auth.deleteUser(uid);
+}
+
+export async function createFirebaseCustomToken(
+  uid: string,
+  claims?: Record<string, unknown>
+): Promise<string> {
+  if (testAuthGatewayOverride) {
+    return testAuthGatewayOverride.createCustomToken(uid, claims);
+  }
+  const auth = getAdminAuthForUserManagement();
+  return auth.createCustomToken(uid, claims);
+}
+
 let cachedFirestore: Firestore | null = null;
 
 export function getAdminFirestore(): Firestore {
@@ -249,4 +419,5 @@ export function resetFirebaseAdminForTesting(): void {
   cachedVerifyApp = null;
   cachedFirestore = null;
   cachedStorage = null;
+  testAuthGatewayOverride = null;
 }

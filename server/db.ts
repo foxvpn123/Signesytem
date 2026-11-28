@@ -2,106 +2,35 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  DEFAULT_AGENT_CODE_PATTERNS,
+  DEFAULT_PRINCIPAL_BOX,
+  DEFAULT_SPOUSE_BOX,
+  getPrivateDir,
+  getStorageRoot,
+  normalizeAgentCode,
+  sha256Buffer,
+  sha256Text,
+  validateAgentCodeAgainstRules,
+  type PdfTemplateRecord,
+  type SignatureBoxConfig,
+  type SystemSettingsRecord,
+} from './shared.ts';
 
-export interface SignatureBoxConfig {
-  normX: number;
-  normY: number;
-  normWidth: number;
-  normHeight: number;
-}
-
-export interface PdfTemplateRecord {
-  template_id: string;
-  name: string;
-  version: number;
-  file_path: string;
-  checksum_sha256: string;
-  page_width: number;
-  page_height: number;
-  rotation: number;
-  principal_box_json: string;
-  spouse_box_json: string;
-  is_active: number;
-  updated_by: string | null;
-  created_at: string;
-}
-
-export interface SystemSettingsRecord {
-  setting_id: string;
-  production_signing_enabled: number;
-  token_expiry_hours: number;
-  data_retention_days: number;
-  agent_code_patterns_json: string;
-  require_admin_mfa_notice: number;
-  updated_by: string | null;
-  updated_at: string;
-}
-
-export const DEFAULT_AGENT_CODE_PATTERNS = [
-  '^AGL/[A-Z]/[0-9]{3,8}$',
-  '^AGL/[A-Z0-9]{1,6}(/[0-9]{2,8})?$',
-  '^JLI/[A-Z0-9]{2,8}/[0-9]{2,8}$',
-  '^[A-Z]{2,6}/[A-Z0-9]{1,6}(/[A-Z0-9]{1,8})?$',
-];
-
-export const DEFAULT_PRINCIPAL_BOX: SignatureBoxConfig = {
-  normX: 0.1274,
-  normY: 0.794,
-  normWidth: 0.2371,
-  normHeight: 0.048,
+export {
+  DEFAULT_AGENT_CODE_PATTERNS,
+  DEFAULT_PRINCIPAL_BOX,
+  DEFAULT_SPOUSE_BOX,
+  getPrivateDir,
+  getStorageRoot,
+  normalizeAgentCode,
+  sha256Buffer,
+  sha256Text,
+  validateAgentCodeAgainstRules,
+  type PdfTemplateRecord,
+  type SignatureBoxConfig,
+  type SystemSettingsRecord,
 };
-
-export const DEFAULT_SPOUSE_BOX: SignatureBoxConfig = {
-  normX: 0.6895,
-  normY: 0.794,
-  normWidth: 0.1927,
-  normHeight: 0.048,
-};
-
-export function getStorageRoot(): string {
-  return process.env.SIGNFLOW_STORAGE_DIR
-    ? path.resolve(process.env.SIGNFLOW_STORAGE_DIR)
-    : path.resolve(process.cwd(), 'storage');
-}
-
-export function getPrivateDir(subDir: 'templates' | 'signatures' | 'generated'): string {
-  const dir = path.join(getStorageRoot(), 'private', subDir);
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-export function sha256Buffer(buf: Buffer): string {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-export function sha256Text(val: string): string {
-  return crypto.createHash('sha256').update(val, 'utf8').digest('hex');
-}
-
-export function normalizeAgentCode(raw: string): string {
-  return raw.trim().toUpperCase().replace(/\s+/g, '');
-}
-
-export function validateAgentCodeAgainstRules(code: string, patternsJson: string): boolean {
-  const normalized = normalizeAgentCode(code);
-  if (normalized.length < 3 || normalized.length > 40) return false;
-  let patterns: string[] = DEFAULT_AGENT_CODE_PATTERNS;
-  try {
-    const parsed = JSON.parse(patternsJson);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      patterns = parsed.filter((p): p is string => typeof p === 'string');
-    }
-  } catch {
-    patterns = DEFAULT_AGENT_CODE_PATTERNS;
-  }
-  return patterns.some((pattern) => {
-    try {
-      return new RegExp(pattern).test(normalized);
-    } catch {
-      return false;
-    }
-  });
-}
 
 let dbInstance: Database.Database | null = null;
 let currentDbPath: string | null = null;
@@ -135,6 +64,7 @@ export function getDb(): Database.Database {
       role TEXT NOT NULL CHECK(role IN ('admin', 'agent')),
       status TEXT NOT NULL CHECK(status IN ('pending_approval', 'active', 'rejected', 'suspended')),
       email_verified INTEGER NOT NULL DEFAULT 0,
+      password_hash TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -267,6 +197,13 @@ export function getDb(): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_docs_req ON generated_documents(request_id);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
   `);
+
+  const userColumns = db
+    .prepare("PRAGMA table_info('users')")
+    .all() as Array<{ name: string }>;
+  if (!userColumns.some((col) => col.name === 'password_hash')) {
+    db.exec('ALTER TABLE users ADD COLUMN password_hash TEXT');
+  }
 
   const reqColumns = db
     .prepare("PRAGMA table_info('signature_requests')")

@@ -2,21 +2,10 @@ import 'dotenv/config';
 import express, { type Express } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { registerApiRoutes } from './server/routes.ts';
+import { createApiApp } from './server/app.ts';
 
 export function createApp(): Express {
-  const app = express();
-  app.set('trust proxy', true);
-
-  // Security headers
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    next();
-  });
-
-  registerApiRoutes(app);
-  return app;
+  return createApiApp();
 }
 
 async function startServer(): Promise<void> {

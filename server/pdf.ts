@@ -7,7 +7,7 @@ import {
   sha256Buffer,
   type PdfTemplateRecord,
   type SignatureBoxConfig,
-} from './db.ts';
+} from './shared.ts';
 
 export class TemplateConfigError extends Error {
   constructor(message: string) {

@@ -22,11 +22,17 @@ import {
   sha256Text,
   validateAgentCodeAgainstRules,
   type SignatureBoxConfig,
-} from './db.ts';
+} from './shared.ts';
 import {
+  createFirebaseAuthUser,
+  createFirebaseCustomToken,
+  deleteFirebaseAuthUser,
+  FirebaseAuthError,
   FirebaseConfigurationError,
   isFirebaseAdminConfigured,
   isProductionEnvironment,
+  sendPasswordResetWithFirebaseAuth,
+  verifyPasswordWithFirebaseAuth,
 } from './firebaseAdmin.ts';
 import {
   createSyntheticSampleSignaturePng,
@@ -40,6 +46,29 @@ const registerAgentSchema = z.object({
   fullName: z.string().trim().min(2).max(120),
   agentCode: z.string().trim().min(3).max(40),
   mobile: z.string().trim().min(7).max(20),
+});
+
+const fullAgentRegisterSchema = z
+  .object({
+    fullName: z.string().trim().min(2).max(120),
+    agentCode: z.string().trim().min(3).max(40),
+    email: z.string().trim().email().max(254),
+    mobile: z.string().trim().min(7).max(20),
+    password: z.string().min(8).max(128),
+    confirmPassword: z.string().min(8).max(128),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+const agentLoginSchema = z.object({
+  agentCode: z.string().trim().min(1, 'Agent Code is required.').max(40),
+  password: z.string().min(1, 'Password is required.').max(256),
+});
+
+const forgotPasswordSchema = z.object({
+  agentCode: z.string().trim().min(1, 'Agent Code is required.').max(40),
 });
 
 const createRequestSchema = z.object({
@@ -131,6 +160,23 @@ export function registerApiRoutes(app: Express): void {
   const publicSignReadLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 45, keyPrefix: 'sign_get' });
   const publicSignPostLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 15, keyPrefix: 'sign_post' });
   const authApiLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120, keyPrefix: 'auth_api' });
+  const agentRegisterLimiter = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 20, keyPrefix: 'agent_reg' });
+  const agentLoginIpLimiter = createRateLimiter({ windowMs: 5 * 60_000, maxRequests: 25, keyPrefix: 'agent_login_ip' });
+  const agentLoginCodeLimiter = createRateLimiter({
+    windowMs: 5 * 60_000,
+    maxRequests: 10,
+    keyPrefix: 'agent_login_code',
+    keySuffix: (req) =>
+      typeof req.body?.agentCode === 'string' ? normalizeAgentCode(req.body.agentCode).slice(0, 40) : 'none',
+  });
+  const forgotPasswordIpLimiter = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 10, keyPrefix: 'forgot_ip' });
+  const forgotPasswordCodeLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 5,
+    keyPrefix: 'forgot_code',
+    keySuffix: (req) =>
+      typeof req.body?.agentCode === 'string' ? normalizeAgentCode(req.body.agentCode).slice(0, 40) : 'none',
+  });
 
   // Public Health & Compliance Status (strictly safe diagnostics; zero secrets)
   app.get(
@@ -208,7 +254,339 @@ export function registerApiRoutes(app: Express): void {
     })
   );
 
-  // Agent Registration (never allows self-registering as admin)
+  // Public Agent Registration with Agent Code + Email + Password (pending admin approval)
+  app.post(
+    '/api/auth/agent-register',
+    agentRegisterLimiter,
+    asyncHandler(async (req: Request, res: Response) => {
+      const parsed = fullAgentRegisterSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
+        return;
+      }
+
+      const normalizedCode = normalizeAgentCode(parsed.data.agentCode);
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
+      const fullName = parsed.data.fullName.trim();
+      const mobile = parsed.data.mobile.trim();
+
+      if (normalizedEmail === getBootstrapAdminEmail()) {
+        res.status(400).json({ error: 'Administrator email cannot be registered as a pending agent.' });
+        return;
+      }
+
+      const store = await getStore();
+      const settings = await store.getSettings();
+      if (!validateAgentCodeAgainstRules(normalizedCode, settings.agent_code_patterns_json)) {
+        res.status(400).json({
+          error:
+            'Agent code format is invalid under current company validation rules (e.g., AGL/L/12345 or JLI/WP/0451).',
+        });
+        return;
+      }
+
+      const conflict = await store.findAgentConflict(normalizedCode, normalizedEmail);
+      if (conflict === 'CODE_EXISTS') {
+        res.status(409).json({ error: 'This agent code is already registered to another account.' });
+        return;
+      }
+      if (conflict === 'EMAIL_EXISTS') {
+        res.status(409).json({ error: 'This email address is already registered.' });
+        return;
+      }
+
+      let createdUid: string | null = null;
+      let createdFirebaseUser = false;
+
+      try {
+        if (store.backendName === 'firebase') {
+          const created = await createFirebaseAuthUser({
+            email: normalizedEmail,
+            password: parsed.data.password,
+            displayName: fullName,
+          });
+          createdUid = created.uid;
+          createdFirebaseUser = true;
+        } else {
+          createdUid = `agent_${crypto.randomUUID().replace(/-/g, '')}`;
+        }
+
+        const result = await store.registerAgent({
+          uid: createdUid,
+          email: normalizedEmail,
+          emailVerified: false,
+          fullName,
+          normalizedCode,
+          mobile,
+        });
+
+        if (store.backendName === 'sqlite' && store.setLocalPasswordHash) {
+          await store.setLocalPasswordHash(createdUid, parsed.data.password);
+        }
+
+        if (!result.alreadyRegistered) {
+          await store.recordAuditEvent({
+            actorUid: createdUid,
+            actorRole: 'agent',
+            action: 'AGENT_REGISTERED',
+            targetType: 'agent',
+            targetId: createdUid,
+            details: { agentCode: normalizedCode },
+          });
+        }
+
+        res.status(201).json({
+          ok: true,
+          status: result.status,
+          agentCode: normalizedCode,
+          message: 'Registration submitted. Your account is pending administrator approval.',
+        });
+      } catch (err) {
+        if (createdFirebaseUser && createdUid) {
+          await deleteFirebaseAuthUser(createdUid).catch(() => {});
+        }
+        if (err instanceof FirebaseConfigurationError) {
+          res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
+          return;
+        }
+        const fbCode =
+          err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
+        if (fbCode === 'auth/email-already-exists') {
+          res.status(409).json({ error: 'This email address is already registered.' });
+          return;
+        }
+        if (fbCode === 'auth/invalid-password') {
+          res.status(400).json({ error: 'Password must be at least 6 characters.' });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '';
+        if (msg === 'DUPLICATE_AGENT_CODE') {
+          res.status(409).json({ error: 'This agent code is already registered to another account.' });
+          return;
+        }
+        if (msg === 'DUPLICATE_EMAIL') {
+          res.status(409).json({ error: 'This email address is already registered.' });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to complete agent registration.' });
+      }
+    })
+  );
+
+  // Server-Side Agent Code + Password Authentication (never exposes email, verifies password before minting custom token)
+  app.post(
+    '/api/auth/agent-login',
+    agentLoginIpLimiter,
+    agentLoginCodeLimiter,
+    asyncHandler(async (req: Request, res: Response) => {
+      const parsed = agentLoginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Agent Code and Password are required.' });
+        return;
+      }
+
+      const normalizedCode = normalizeAgentCode(parsed.data.agentCode);
+      const password = parsed.data.password;
+      const store = await getStore();
+
+      const agent = await store.lookupAgentByCode(normalizedCode);
+      if (!agent) {
+        res.status(401).json({ error: 'Invalid agent code or password.' });
+        return;
+      }
+
+      if (store.backendName === 'firebase') {
+        try {
+          const verifiedAuth = await verifyPasswordWithFirebaseAuth(agent.email, password);
+          if (verifiedAuth.uid !== agent.uid) {
+            await store.recordAuditEvent({
+              actorUid: agent.uid,
+              actorRole: 'system',
+              action: 'AGENT_LOGIN_UID_MISMATCH',
+              targetType: 'agent',
+              targetId: agent.uid,
+              details: { agentCode: agent.agentCode },
+            });
+            res.status(401).json({ error: 'Invalid agent code or password.' });
+            return;
+          }
+        } catch (err) {
+          if (err instanceof FirebaseConfigurationError) {
+            res.status(503).json({ error: err.message, code: 'SERVER_CONFIGURATION_ERROR' });
+            return;
+          }
+          if (err instanceof FirebaseAuthError) {
+            if (err.code === 'USER_DISABLED') {
+              res.status(403).json({
+                error: 'Your agent account is disabled or suspended. Please contact an administrator.',
+                code: 'AGENT_SUSPENDED',
+                agentStatus: 'suspended',
+              });
+              return;
+            }
+            if (err.code === 'TOO_MANY_ATTEMPTS_TRY_LATER') {
+              res.status(429).json({ error: 'Too many failed login attempts. Please try again later.' });
+              return;
+            }
+          }
+          res.status(401).json({ error: 'Invalid agent code or password.' });
+          return;
+        }
+      } else {
+        const ok = store.verifyLocalPassword ? await store.verifyLocalPassword(agent.uid, password) : false;
+        if (!ok) {
+          res.status(401).json({ error: 'Invalid agent code or password.' });
+          return;
+        }
+      }
+
+      if (agent.role === 'admin') {
+        res.status(403).json({
+          error: 'Administrator accounts must sign in through the Administrator Login page.',
+          code: 'ADMIN_LOGIN_REQUIRED',
+        });
+        return;
+      }
+
+      if (agent.status === 'pending_approval') {
+        await store.recordAuditEvent({
+          actorUid: agent.uid,
+          actorRole: 'agent',
+          action: 'AGENT_LOGIN_BLOCKED_PENDING',
+          targetType: 'agent',
+          targetId: agent.uid,
+          details: { agentCode: agent.agentCode },
+        });
+        res.status(403).json({
+          error: 'Your agent account is pending administrator approval. Please wait for an administrator to activate your account.',
+          code: 'AGENT_PENDING_APPROVAL',
+          agentStatus: 'pending_approval',
+        });
+        return;
+      }
+
+      if (agent.status === 'suspended') {
+        await store.recordAuditEvent({
+          actorUid: agent.uid,
+          actorRole: 'agent',
+          action: 'AGENT_LOGIN_BLOCKED_SUSPENDED',
+          targetType: 'agent',
+          targetId: agent.uid,
+          details: { agentCode: agent.agentCode },
+        });
+        res.status(403).json({
+          error: 'Your agent account has been suspended. Please contact an administrator.',
+          code: 'AGENT_SUSPENDED',
+          agentStatus: 'suspended',
+        });
+        return;
+      }
+
+      if (agent.status === 'rejected') {
+        await store.recordAuditEvent({
+          actorUid: agent.uid,
+          actorRole: 'agent',
+          action: 'AGENT_LOGIN_BLOCKED_REJECTED',
+          targetType: 'agent',
+          targetId: agent.uid,
+          details: { agentCode: agent.agentCode },
+        });
+        res.status(403).json({
+          error: 'Your agent registration was not approved. Please contact your branch administrator.',
+          code: 'AGENT_REJECTED',
+          agentStatus: 'rejected',
+        });
+        return;
+      }
+
+      if (agent.status !== 'active') {
+        res.status(403).json({ error: 'Agent account is not active.', code: 'AGENT_INACTIVE' });
+        return;
+      }
+
+      let customToken: string;
+      if (store.backendName === 'firebase') {
+        customToken = await createFirebaseCustomToken(agent.uid, { authMethod: 'agent_code' });
+      } else if (process.env.NODE_ENV === 'test' && process.env.SIGNFLOW_TEST_AUTH === '1') {
+        const encoded = Buffer.from(
+          JSON.stringify({
+            uid: agent.uid,
+            email: agent.email,
+            emailVerified: true,
+            name: agent.fullName,
+          }),
+          'utf8'
+        ).toString('base64url');
+        customToken = `test-token:${encoded}`;
+      } else {
+        throw new FirebaseConfigurationError(
+          'Firebase Admin credentials are required to issue session tokens.'
+        );
+      }
+
+      await store.recordAuditEvent({
+        actorUid: agent.uid,
+        actorRole: 'agent',
+        action: 'AGENT_LOGIN_SUCCESS',
+        targetType: 'agent',
+        targetId: agent.uid,
+        details: { agentCode: agent.agentCode, method: 'agent_code' },
+      });
+
+      res.json({
+        customToken,
+        actor: {
+          uid: agent.uid,
+          role: 'agent',
+          agentStatus: 'active',
+          agentCode: agent.agentCode,
+          fullName: agent.fullName,
+        },
+      });
+    })
+  );
+
+  // Agent Forgot Password by Agent Code (never exposes email address)
+  app.post(
+    '/api/auth/forgot-password',
+    forgotPasswordIpLimiter,
+    forgotPasswordCodeLimiter,
+    asyncHandler(async (req: Request, res: Response) => {
+      const parsed = forgotPasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Agent Code is required.' });
+        return;
+      }
+
+      const normalizedCode = normalizeAgentCode(parsed.data.agentCode);
+      const store = await getStore();
+      const agent = await store.lookupAgentByCode(normalizedCode);
+
+      if (agent && agent.email) {
+        if (store.backendName === 'firebase') {
+          await sendPasswordResetWithFirebaseAuth(agent.email).catch((err) => {
+            if (err instanceof FirebaseConfigurationError) throw err;
+          });
+        }
+        await store.recordAuditEvent({
+          actorUid: agent.uid,
+          actorRole: 'agent',
+          action: 'AGENT_PASSWORD_RESET_REQUESTED',
+          targetType: 'agent',
+          targetId: agent.uid,
+          details: { agentCode: agent.agentCode },
+        });
+      }
+
+      res.json({
+        ok: true,
+        message:
+          'If an agent account matches the provided Agent Code, password reset instructions have been sent to the registered email address.',
+      });
+    })
+  );
+
+  // Legacy authenticated Agent Registration endpoint (preserved for backward compatibility)
   app.post(
     '/api/auth/register-agent',
     authApiLimiter,

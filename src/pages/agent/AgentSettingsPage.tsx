@@ -5,16 +5,21 @@ import { useToast } from '../../components/ToastProvider';
 import { useAuth } from '../../contexts/AuthContext';
 
 export function AgentSettingsPage() {
-  const { actor, tokenExpiryHours, activeTemplate, requestPasswordReset } = useAuth();
+  const { actor, tokenExpiryHours, activeTemplate, requestAgentPasswordReset, requestAdminPasswordReset } = useAuth();
   const { showToast } = useToast();
   const [sendingReset, setSendingReset] = useState(false);
 
   const handleResetPassword = async () => {
-    if (!actor?.email) return;
+    if (!actor) return;
     setSendingReset(true);
     try {
-      await requestPasswordReset(actor.email);
-      showToast('Password reset link sent to your registered email.', 'success');
+      if (actor.agentCode) {
+        const msg = await requestAgentPasswordReset(actor.agentCode);
+        showToast(msg, 'success');
+      } else if (actor.email) {
+        await requestAdminPasswordReset(actor.email);
+        showToast('Password reset link sent to your registered email.', 'success');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to send reset email.', 'error');
     } finally {

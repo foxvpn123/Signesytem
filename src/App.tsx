@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider } from './components/ToastProvider';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { AdminLoginPage } from './pages/AdminLoginPage';
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
 import { LoginPage } from './pages/LoginPage';
 import { PendingApprovalPage } from './pages/PendingApprovalPage';
@@ -34,8 +35,8 @@ function RequireActiveAgent({ children }: { children: React.ReactNode }) {
   const { firebaseUser, actor, loading } = useAuth();
   if (loading) return <LoadingScreen />;
   if (!firebaseUser || !actor) return <Navigate to="/login" replace />;
-  if (actor.role === 'admin') return <>{children}</>;
-  if (!actor.emailVerified || actor.agentStatus !== 'active') {
+  if (actor.role === 'admin' && actor.emailVerified) return <>{children}</>;
+  if (actor.agentStatus !== 'active') {
     return <Navigate to="/pending-approval" replace />;
   }
   return <>{children}</>;
@@ -44,9 +45,12 @@ function RequireActiveAgent({ children }: { children: React.ReactNode }) {
 function RequireAdmin({ children }: { children: React.ReactNode }) {
   const { firebaseUser, actor, loading } = useAuth();
   if (loading) return <LoadingScreen />;
-  if (!firebaseUser || !actor) return <Navigate to="/login" replace />;
+  if (!firebaseUser || !actor) return <Navigate to="/admin/login" replace />;
   if (actor.role !== 'admin' || !actor.emailVerified) {
-    return <Navigate to="/agent/dashboard" replace />;
+    if (actor.agentStatus === 'active') {
+      return <Navigate to="/agent/dashboard" replace />;
+    }
+    return <Navigate to="/login" replace />;
   }
   return <>{children}</>;
 }
@@ -55,8 +59,8 @@ function RootRedirect() {
   const { firebaseUser, actor, loading } = useAuth();
   if (loading) return <LoadingScreen />;
   if (!firebaseUser || !actor) return <Navigate to="/login" replace />;
-  if (actor.role === 'admin') return <Navigate to="/admin/dashboard" replace />;
-  if (actor.emailVerified && actor.agentStatus === 'active') {
+  if (actor.role === 'admin' && actor.emailVerified) return <Navigate to="/admin/dashboard" replace />;
+  if (actor.agentStatus === 'active') {
     return <Navigate to="/agent/dashboard" replace />;
   }
   return <Navigate to="/pending-approval" replace />;
@@ -71,6 +75,7 @@ export default function App() {
             <Routes>
               <Route path="/" element={<RootRedirect />} />
               <Route path="/login" element={<LoginPage />} />
+              <Route path="/admin/login" element={<AdminLoginPage />} />
               <Route path="/register" element={<RegisterPage />} />
               <Route path="/forgot-password" element={<ForgotPasswordPage />} />
               <Route path="/pending-approval" element={<PendingApprovalPage />} />

@@ -6,11 +6,12 @@ import {
   DEFAULT_AGENT_CODE_PATTERNS,
   DEFAULT_PRINCIPAL_BOX,
   DEFAULT_SPOUSE_BOX,
+  normalizeAgentCode,
   sha256Buffer,
   type PdfTemplateRecord,
   type SignatureBoxConfig,
   type SystemSettingsRecord,
-} from './db.ts';
+} from './shared.ts';
 import {
   getAdminFirestore,
   getAdminStorageBucket,
@@ -19,6 +20,7 @@ import {
 import { TemplateConfigError } from './pdf.ts';
 import type {
   ActorIdentityInput,
+  AgentAuthRecord,
   RequestDetailPayload,
   SignFlowHealthStatus,
   SignFlowStore,
@@ -267,11 +269,13 @@ export class FirestoreSignFlowStore implements SignFlowStore {
     const userData = userSnap.exists ? userSnap.data() : undefined;
     const agentData = agentSnap.exists ? agentSnap.data() : undefined;
 
+    const resolvedEmail = String(verified.email || userData?.email || agentData?.email || '').toLowerCase();
+
     if (isBootstrappedAdmin) {
       if (!userSnap.exists) {
         await db.collection('users').doc(verified.uid).set({
           uid: verified.uid,
-          email: verified.email,
+          email: resolvedEmail,
           fullName: verified.name || 'System Administrator',
           role: 'admin',
           status: 'active',
@@ -289,14 +293,14 @@ export class FirestoreSignFlowStore implements SignFlowStore {
       if (!adminSnap.exists) {
         await db.collection('admins').doc(verified.uid).set({
           uid: verified.uid,
-          email: verified.email,
+          email: resolvedEmail,
           createdAt: FieldValue.serverTimestamp(),
         });
       }
 
       return {
         uid: verified.uid,
-        email: verified.email,
+        email: resolvedEmail,
         emailVerified: true,
         role: 'admin',
         agentStatus: 'active',
@@ -308,24 +312,151 @@ export class FirestoreSignFlowStore implements SignFlowStore {
     if ((adminSnap.exists || (userData?.role === 'admin' && userData?.status === 'active')) && verified.emailVerified) {
       return {
         uid: verified.uid,
-        email: verified.email,
+        email: resolvedEmail,
         emailVerified: true,
         role: 'admin',
         agentStatus: 'active',
         agentCode: agentData?.agentCode ? String(agentData.agentCode) : 'ADMIN',
-        fullName: userData?.fullName ? String(userData.fullName) : verified.name || verified.email,
+        fullName: userData?.fullName ? String(userData.fullName) : verified.name || resolvedEmail,
       };
     }
 
     return {
       uid: verified.uid,
-      email: verified.email,
+      email: resolvedEmail,
       emailVerified: verified.emailVerified,
       role: 'agent',
       agentStatus: (agentData?.status ?? userData?.status ?? null) as VerifiedActorRecord['agentStatus'],
       agentCode: agentData?.agentCode ? String(agentData.agentCode) : null,
-      fullName: String(agentData?.fullName || userData?.fullName || verified.name || verified.email),
+      fullName: String(agentData?.fullName || userData?.fullName || verified.name || resolvedEmail),
     };
+  }
+
+  async lookupAgentByCode(normalizedCode: string): Promise<AgentAuthRecord | null> {
+    const db = this.firestore;
+    const codeLockRef = db.collection('agent_code_locks').doc(encodeLockId(normalizedCode));
+    const lockSnap = await codeLockRef.get();
+
+    let agentDoc: FirebaseFirestore.DocumentSnapshot | null = null;
+    let needsMigration = false;
+
+    if (lockSnap.exists && lockSnap.data()?.uid) {
+      const uid = String(lockSnap.data()!.uid);
+      const snap = await db.collection('agents').doc(uid).get();
+      if (snap.exists && snap.data()) {
+        agentDoc = snap;
+      }
+    }
+
+    if (!agentDoc) {
+      const byNorm = await db
+        .collection('agents')
+        .where('agentCodeNormalized', '==', normalizedCode)
+        .limit(1)
+        .get();
+      if (!byNorm.empty) {
+        agentDoc = byNorm.docs[0];
+        needsMigration = true;
+      }
+    }
+
+    if (!agentDoc) {
+      const byRaw = await db
+        .collection('agents')
+        .where('agentCode', '==', normalizedCode)
+        .limit(1)
+        .get();
+      if (!byRaw.empty) {
+        agentDoc = byRaw.docs[0];
+        needsMigration = true;
+      }
+    }
+
+    // Legacy fallback: scan bounded agents collection for un-normalized legacy agentCode values (e.g., mixed case/spaces)
+    if (!agentDoc) {
+      const allAgents = await db.collection('agents').limit(1000).get();
+      const matched = allAgents.docs.find((d) => {
+        const rawCode = d.data()?.agentCode;
+        return typeof rawCode === 'string' && normalizeAgentCode(rawCode) === normalizedCode;
+      });
+      if (matched) {
+        agentDoc = matched;
+        needsMigration = true;
+      }
+    }
+
+    if (!agentDoc || !agentDoc.exists || !agentDoc.data()) {
+      return null;
+    }
+
+    const data = agentDoc.data()!;
+    const uid = String(data.uid || agentDoc.id);
+    const email = String(data.email || '').trim().toLowerCase();
+    if (!email) return null;
+
+    if (needsMigration) {
+      const emailLockRef = db.collection('agent_email_locks').doc(encodeLockId(email));
+      await db
+        .runTransaction(async (tx) => {
+          const [curLock, curEmailLock] = await Promise.all([tx.get(codeLockRef), tx.get(emailLockRef)]);
+          if (!curLock.exists) {
+            tx.set(codeLockRef, {
+              uid,
+              agentCode: normalizedCode,
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
+          if (!curEmailLock.exists) {
+            tx.set(emailLockRef, {
+              uid,
+              email,
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
+          if (data.agentCodeNormalized !== normalizedCode || data.agentCode !== normalizedCode) {
+            tx.update(agentDoc!.ref, {
+              agentCode: normalizedCode,
+              agentCodeNormalized: normalizedCode,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    const userSnap = await db.collection('users').doc(uid).get();
+    const userRole = userSnap.exists && userSnap.data()?.role === 'admin' ? 'admin' : 'agent';
+
+    return {
+      uid,
+      email,
+      agentCode: normalizeAgentCode(String(data.agentCode || normalizedCode)),
+      fullName: String(data.fullName || ''),
+      status: (data.status || 'pending_approval') as AgentAuthRecord['status'],
+      role: userRole,
+    };
+  }
+
+  async findAgentConflict(normalizedCode: string, email: string): Promise<'CODE_EXISTS' | 'EMAIL_EXISTS' | null> {
+    const db = this.firestore;
+    const normalizedEmail = email.trim().toLowerCase();
+    const codeLockRef = db.collection('agent_code_locks').doc(encodeLockId(normalizedCode));
+    const emailLockRef = db.collection('agent_email_locks').doc(encodeLockId(normalizedEmail));
+
+    const [codeLock, emailLock, dupCodeSnap, dupEmailSnap] = await Promise.all([
+      codeLockRef.get(),
+      emailLockRef.get(),
+      db.collection('agents').where('agentCodeNormalized', '==', normalizedCode).limit(1).get(),
+      db.collection('agents').where('email', '==', normalizedEmail).limit(1).get(),
+    ]);
+
+    if (codeLock.exists || !dupCodeSnap.empty) return 'CODE_EXISTS';
+    if (emailLock.exists || !dupEmailSnap.empty) return 'EMAIL_EXISTS';
+
+    const existingLegacy = await this.lookupAgentByCode(normalizedCode);
+    if (existingLegacy) return 'CODE_EXISTS';
+
+    return null;
   }
 
   async getSettings(): Promise<SystemSettingsRecord> {

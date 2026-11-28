@@ -6,7 +6,12 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { PDFDocument } from 'pdf-lib';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import handler from '../api/index.ts';
-import { resetFirebaseAdminForTesting } from '../server/firebaseAdmin.ts';
+import catchAllHandler from '../api/[...route].ts';
+import { resetRateLimiterForTesting } from '../server/auth.ts';
+import {
+  resetFirebaseAdminForTesting,
+  setFirebaseAuthGatewayForTesting,
+} from '../server/firebaseAdmin.ts';
 import { FirestoreSignFlowStore } from '../server/firestoreStore.ts';
 import { createSyntheticSampleSignaturePng } from '../server/pdf.ts';
 import { resetStoreForTesting, setStoreForTesting } from '../server/store.ts';
@@ -197,9 +202,14 @@ describe('Janashakthi SignFlow — Vercel Serverless Routing, Firebase Store & D
   const originalEnv = { ...process.env };
   const servers: Server[] = [];
 
-  async function startVercelHandlerServer(): Promise<{ baseUrl: string }> {
+  async function startVercelHandlerServer(
+    targetHandler: typeof handler = handler
+  ): Promise<{ baseUrl: string }> {
     const server = http.createServer((req, res) => {
-      handler(req as unknown as Parameters<typeof handler>[0], res as unknown as Parameters<typeof handler>[1]);
+      void targetHandler(
+        req as unknown as Parameters<typeof handler>[0],
+        res as unknown as Parameters<typeof handler>[1]
+      );
     });
     servers.push(server);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -214,6 +224,7 @@ describe('Janashakthi SignFlow — Vercel Serverless Routing, Firebase Store & D
     setStoreForTesting(null);
     resetStoreForTesting();
     resetFirebaseAdminForTesting();
+    resetRateLimiterForTesting();
     process.env = { ...originalEnv };
   });
 
@@ -232,9 +243,9 @@ describe('Janashakthi SignFlow — Vercel Serverless Routing, Firebase Store & D
     };
 
     expect(config.outputDirectory).toBe('dist');
-    expect(config.functions['api/index.ts']).toBeDefined();
-    expect(config.functions['api/index.ts'].includeFiles).toContain('firebase-applet-config.json');
-    expect(config.functions['api/index.ts'].includeFiles).toContain('public/assets/aistudio/**');
+    expect(config.functions['api/**/*.ts']).toBeDefined();
+    expect(config.functions['api/**/*.ts'].includeFiles).toContain('firebase-applet-config.json');
+    expect(config.functions['api/**/*.ts'].includeFiles).toContain('public/assets/aistudio/**');
 
     const apiExact = config.rewrites.find((r) => r.source === '/api');
     const apiWildcard = config.rewrites.find((r) => r.source === '/api/(.*)');
@@ -494,5 +505,275 @@ describe('Janashakthi SignFlow — Vercel Serverless Routing, Firebase Store & D
     const size = loadedPdf.getPage(0).getSize();
     expect(Math.round(size.width)).toBe(595);
     expect(Math.round(size.height)).toBe(842);
+  });
+
+  it('4. Firebase Agent Code registration, login, custom token issuance, status checks, forgot-password, and legacy account migration', async () => {
+    process.env.NODE_ENV = 'test';
+    process.env.SIGNFLOW_TEST_AUTH = '1';
+    process.env.ADMIN_BOOTSTRAP_EMAIL = 'foxvpninternet@gmail.com';
+    process.env.SIGNFLOW_TOKEN_PEPPER = 'test-prod-pepper-0123456789abcdef0123456789';
+
+    const fakeDb = createInMemoryFirestore();
+    const fakeBucket = createInMemoryStorageBucket();
+    const firebaseStore = new FirestoreSignFlowStore({
+      firestore: fakeDb,
+      bucket: fakeBucket as unknown as ReturnType<
+        typeof import('../server/firebaseAdmin.ts').getAdminStorageBucket
+      >,
+      firebaseConfiguredOverride: true,
+    });
+    await firebaseStore.init();
+    setStoreForTesting(firebaseStore);
+
+    // Track Firebase Auth operations in-memory
+    const authUsersByEmail = new Map<string, { uid: string; email: string; password: string }>();
+    const authUsersByUid = new Map<string, { uid: string; email: string; password: string }>();
+    const passwordResetEmailsSent: string[] = [];
+    const customTokensIssued: string[] = [];
+    let uidCounter = 100;
+
+    setFirebaseAuthGatewayForTesting({
+      async createUser({ email, password }) {
+        const lower = email.toLowerCase();
+        if (authUsersByEmail.has(lower)) {
+          const err = new Error('Email exists') as Error & { code?: string };
+          err.code = 'auth/email-already-exists';
+          throw err;
+        }
+        const uid = `fb_uid_${++uidCounter}`;
+        const rec = { uid, email: lower, password };
+        authUsersByEmail.set(lower, rec);
+        authUsersByUid.set(uid, rec);
+        return { uid };
+      },
+      async deleteUser(uid) {
+        const rec = authUsersByUid.get(uid);
+        if (rec) {
+          authUsersByUid.delete(uid);
+          authUsersByEmail.delete(rec.email);
+        }
+      },
+      async verifyPassword(email, password) {
+        const rec = authUsersByEmail.get(email.toLowerCase());
+        if (!rec || rec.password !== password) {
+          const { FirebaseAuthError } = await import('../server/firebaseAdmin.ts');
+          throw new FirebaseAuthError('INVALID_LOGIN_CREDENTIALS', 'Invalid credentials');
+        }
+        return { uid: rec.uid, email: rec.email, emailVerified: false };
+      },
+      async sendPasswordReset(email) {
+        passwordResetEmailsSent.push(email.toLowerCase());
+      },
+      async createCustomToken(uid) {
+        customTokensIssued.push(uid);
+        const rec = authUsersByUid.get(uid);
+        const payload = Buffer.from(
+          JSON.stringify({ uid, email: rec?.email || '', emailVerified: false }),
+          'utf8'
+        ).toString('base64url');
+        return `test-token:${payload}`;
+      },
+    });
+
+    // Serve through the catch-all Vercel handler api/[...route].ts as well
+    const { baseUrl } = await startVercelHandlerServer(catchAllHandler);
+
+    // 1. Register Agent via /api/auth/agent-register (mixed case + spacing normalized)
+    const regRes = await fetch(`${baseUrl}/api/auth/agent-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Saman Kumara',
+        agentCode: ' agl / l / 5501 ',
+        email: 'Saman.Kumara@janashakthi.test',
+        mobile: '+94771112233',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const regJson = await regRes.json();
+    expect(regJson.agentCode).toBe('AGL/L/5501');
+    expect(regJson.status).toBe('pending_approval');
+
+    const registeredUid = authUsersByEmail.get('saman.kumara@janashakthi.test')!.uid;
+
+    // 2. Duplicate agent code rejected + does not orphan Firebase Auth user
+    const dupCodeRes = await fetch(`${baseUrl}/api/auth/agent-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Other User',
+        agentCode: 'agl/l/5501',
+        email: 'other.agent@janashakthi.test',
+        mobile: '+94770009988',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    expect(dupCodeRes.status).toBe(409);
+    expect(authUsersByEmail.has('other.agent@janashakthi.test')).toBe(false);
+
+    // 3. Pending agent cannot obtain a custom token even with right password
+    const pendingLoginRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/5501', password: 'StrongPassword123!' }),
+    });
+    expect(pendingLoginRes.status).toBe(403);
+    const pendingLoginJson = await pendingLoginRes.json();
+    expect(pendingLoginJson.code).toBe('AGENT_PENDING_APPROVAL');
+    expect(pendingLoginJson.customToken).toBeUndefined();
+    expect(customTokensIssued).toHaveLength(0);
+
+    // 4. Wrong password & unknown agent code both return generic 401 and no email exposure
+    const wrongPassRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/5501', password: 'WrongPassword!' }),
+    });
+    expect(wrongPassRes.status).toBe(401);
+    const wrongPassText = await wrongPassRes.text();
+    expect(wrongPassText).toContain('Invalid agent code or password.');
+    expect(wrongPassText).not.toContain('saman.kumara');
+
+    const unknownCodeRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/99999', password: 'StrongPassword123!' }),
+    });
+    expect(unknownCodeRes.status).toBe(401);
+    const unknownText = await unknownCodeRes.text();
+    expect(unknownText).toBe(wrongPassText);
+
+    // 5. Admin approves agent -> agent logs in with normalized agent code + gets custom token
+    const adminAuth = makeTestAuthHeader({
+      uid: 'admin-fs-auth',
+      email: 'foxvpninternet@gmail.com',
+      emailVerified: true,
+      name: 'Compliance Admin',
+    });
+    const approveRes = await fetch(`${baseUrl}/api/admin/agents/${registeredUid}/status`, {
+      method: 'POST',
+      headers: { Authorization: adminAuth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'active' }),
+    });
+    expect(approveRes.status).toBe(200);
+
+    const activeLoginRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: ' agl / l / 5501 ', password: 'StrongPassword123!' }),
+    });
+    expect(activeLoginRes.status).toBe(200);
+    const activeLoginJson = await activeLoginRes.json();
+    expect(activeLoginJson.customToken).toBeTruthy();
+    expect(activeLoginJson.actor.agentCode).toBe('AGL/L/5501');
+    expect(activeLoginJson.actor.email).toBeUndefined();
+    expect(customTokensIssued).toEqual([registeredUid]);
+
+    // Approved agent with custom token (even emailVerified=false) accesses agent dashboard, denied admin overview
+    const agentDashRes = await fetch(`${baseUrl}/api/agent/dashboard`, {
+      headers: { Authorization: `Bearer ${activeLoginJson.customToken}` },
+    });
+    expect(agentDashRes.status).toBe(200);
+
+    const agentAdminRes = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${activeLoginJson.customToken}` },
+    });
+    expect(agentAdminRes.status).toBe(403);
+
+    // 6. Forgot password resolves email privately and never leaks email in response
+    const forgotValidRes = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/5501' }),
+    });
+    expect(forgotValidRes.status).toBe(200);
+    const forgotValidText = await forgotValidRes.text();
+    expect(forgotValidText).not.toContain('saman.kumara');
+    expect(passwordResetEmailsSent).toEqual(['saman.kumara@janashakthi.test']);
+
+    const forgotInvalidRes = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/00000' }),
+    });
+    expect(forgotInvalidRes.status).toBe(200);
+    expect(await forgotInvalidRes.text()).toBe(forgotValidText);
+
+    // 7. Suspended & rejected agent logins blocked without minting custom tokens
+    await fetch(`${baseUrl}/api/admin/agents/${registeredUid}/status`, {
+      method: 'POST',
+      headers: { Authorization: adminAuth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'suspended' }),
+    });
+    const suspendedRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/5501', password: 'StrongPassword123!' }),
+    });
+    expect(suspendedRes.status).toBe(403);
+    expect((await suspendedRes.json()).code).toBe('AGENT_SUSPENDED');
+
+    await fetch(`${baseUrl}/api/admin/agents/${registeredUid}/status`, {
+      method: 'POST',
+      headers: { Authorization: adminAuth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'rejected', rejectionReason: 'Expired license' }),
+    });
+    const rejectedRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'AGL/L/5501', password: 'StrongPassword123!' }),
+    });
+    expect(rejectedRes.status).toBe(403);
+    expect((await rejectedRes.json()).code).toBe('AGENT_REJECTED');
+
+    // 8. Legacy email-based Firestore agent account (missing agentCodeNormalized & lock docs) migrates on login
+    const legacyUid = 'legacy-agent-uid-1';
+    authUsersByEmail.set('legacy.agent@janashakthi.test', {
+      uid: legacyUid,
+      email: 'legacy.agent@janashakthi.test',
+      password: 'LegacyPassword123!',
+    });
+    authUsersByUid.set(legacyUid, authUsersByEmail.get('legacy.agent@janashakthi.test')!);
+    const nowTs = Timestamp.now();
+    await fakeDb.collection('users').doc(legacyUid).set({
+      uid: legacyUid,
+      email: 'legacy.agent@janashakthi.test',
+      fullName: 'Legacy Agent',
+      role: 'agent',
+      status: 'active',
+      createdAt: nowTs,
+      updatedAt: nowTs,
+    });
+    await fakeDb.collection('agents').doc(legacyUid).set({
+      uid: legacyUid,
+      fullName: 'Legacy Agent',
+      agentCode: ' jli/wp/0777 ',
+      email: 'legacy.agent@janashakthi.test',
+      mobile: '+94772223344',
+      status: 'active',
+      createdAt: nowTs,
+      updatedAt: nowTs,
+    });
+
+    const legacyLoginRes = await fetch(`${baseUrl}/api/auth/agent-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentCode: 'JLI/WP/0777', password: 'LegacyPassword123!' }),
+    });
+    expect(legacyLoginRes.status).toBe(200);
+    const legacyLoginJson = await legacyLoginRes.json();
+    expect(legacyLoginJson.actor.uid).toBe(legacyUid);
+    expect(legacyLoginJson.actor.agentCode).toBe('JLI/WP/0777');
+
+    // Verify backfill wrote agentCodeNormalized and lock doc
+    const backfilledAgent = await fakeDb.collection('agents').doc(legacyUid).get();
+    expect(backfilledAgent.data()?.agentCodeNormalized).toBe('JLI/WP/0777');
+    const lockId = Buffer.from('JLI/WP/0777', 'utf8').toString('base64url');
+    const lockDoc = await fakeDb.collection('agent_code_locks').doc(lockId).get();
+    expect(lockDoc.exists).toBe(true);
+    expect(lockDoc.data()?.uid).toBe(legacyUid);
   });
 });
